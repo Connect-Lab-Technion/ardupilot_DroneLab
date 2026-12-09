@@ -3230,6 +3230,16 @@ MAV_RESULT GCS_MAVLINK::set_message_interval(uint32_t msg_id, int32_t interval_u
     } else {
         interval_ms = interval_us / 1000;
     }
+#if MODE_SIMULINK_ENABLED
+    // Technion lab: the DroneLab dashboard requests DRONE_TO_DASHBOARD (9902)
+    // at 2500 us. ModeSimulink::send_drone_to_dashboard() sends at most every
+    // 10 ms, and 4.4 clamped the request silently. Since 4.5 a request faster
+    // than the main loop is refused, so clamp it here to keep the dashboard
+    // contract (about 100 Hz) unchanged.
+    if (id == MSG_DRONE_TO_DASHBOARD && interval_ms != 0 && interval_ms < 10) {
+        interval_ms = 10;
+    }
+#endif
 #if AP_SCHEDULER_ENABLED
     if (interval_ms != 0 && cap_message_interval(interval_ms) > interval_ms) {
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Requested rate for message ID %u too fast. Increase SCHED_LOOP_RATE", (unsigned int)msg_id);
