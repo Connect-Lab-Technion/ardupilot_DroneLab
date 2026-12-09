@@ -55,6 +55,10 @@ extern const AP_HAL::HAL& hal;
 #define JEDEC_ID_WINBOND_W25Q256       0xEF4019
 #define JEDEC_ID_WINBOND_W25Q128_2     0xEF7018
 #define JEDEC_ID_CYPRESS_S25FL128L     0x016018
+// Puya PY25Q128HA (128 Mbit). RDID 9Fh returns 85h 20h 18h (datasheet V1.2, section 10.40).
+// Same command set the driver already uses for the Winbond W25Q128: 03h read, 02h page program
+// (256 B), 20h/52h/D8h erase, C7h chip erase, 05h status, 06h write enable, 24-bit addressing.
+#define JEDEC_ID_PUYA_PY25Q128HA       0x852018
 
 void AP_Logger_DataFlash::Init()
 {
@@ -142,6 +146,7 @@ bool AP_Logger_DataFlash::getSectorCount(void)
     case JEDEC_ID_WINBOND_W25Q128:
     case JEDEC_ID_WINBOND_W25Q128_2:
     case JEDEC_ID_CYPRESS_S25FL128L:
+    case JEDEC_ID_PUYA_PY25Q128HA:
         blocks = 256;
         df_PagePerBlock = 256;
         df_PagePerSector = 16;
