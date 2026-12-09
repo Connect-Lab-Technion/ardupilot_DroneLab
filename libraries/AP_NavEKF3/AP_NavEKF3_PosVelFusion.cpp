@@ -1312,6 +1312,14 @@ void NavEKF3_core::selectHeightForFusion()
             correctEkfOriginHeight();
     }
 
+    // DroneLab patch: when the rangefinder is the active height source the ground is the zero datum
+    // (the optical flow terrain filter is already inhibited in this case), so pin terrainState to 0.
+    // Otherwise a stale terrainState left over from before this source became active is subtracted from
+    // the rangefinder height below, and also corrupts HAGL and the flow scaling.
+    if (activeHgtSource == AP_NavEKF_Source::SourceZ::RANGEFINDER) {
+        terrainState = 0;
+    }
+
     // Select the height measurement source
 #if EK3_FEATURE_EXTERNAL_NAV
     if (extNavDataToFuse && (activeHgtSource == AP_NavEKF_Source::SourceZ::EXTNAV)) {
@@ -1327,8 +1335,7 @@ void NavEKF3_core::selectHeightForFusion()
         if (prevTnb.c.z >= 0.7) {
             // calculate height above ground
             hgtMea  = MAX(rangeDataDelayed.rng * prevTnb.c.z, rngOnGnd);
-            // correct for terrain position relative to datum
-            hgtMea -= terrainState;
+            // terrainState is pinned to 0 above, so no terrain correction is needed here
             // correct sensor so that local position height adjusts to match GPS
             if (frontend->_originHgtMode & (1 << 1) && frontend->_originHgtMode & (1 << 2)) {
                 // offset has to be applied to the measurement, not the NED origin
