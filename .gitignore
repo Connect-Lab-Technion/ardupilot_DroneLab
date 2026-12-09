@@ -168,3 +168,8 @@ libraries/AC_Simulink/rt_zcfcn.h
 libraries/AC_Simulink/solver_zc.h
 libraries/AC_Simulink/zero_crossing_types.h
 libraries/AC_Simulink/buildInfo.mat
+libraries/AC_Simulink/FCS_model.cpp
+libraries/AC_Simulink/FCS_model.h
+libraries/AC_Simulink/FCS_model_data.cpp
+libraries/AC_Simulink/FCS_model_private.h
+libraries/AC_Simulink/FCS_model_types.h
