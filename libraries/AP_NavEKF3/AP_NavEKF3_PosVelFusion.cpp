@@ -1235,8 +1235,10 @@ void NavEKF3_core::selectHeightForFusion()
         if (prevTnb.c.z >= 0.7) {
             // calculate height above ground
             hgtMea  = MAX(rangeDataDelayed.rng * prevTnb.c.z, rngOnGnd);
-            // correct for terrain position relative to datum
-            hgtMea -= terrainState;
+            // lab fork: the rangefinder is the only height reference (no baro/GPS), so
+            // treat the ground as flat at the datum. Subtracting the separately
+            // estimated terrainState let it drift (it is also driven by the optical
+            // flow filter) and drag the vertical position with it.
             velPosObs[5] = -hgtMea;
             // enable fusion
             fuseHgtData = true;
