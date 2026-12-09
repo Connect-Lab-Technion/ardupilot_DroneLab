@@ -5,7 +5,7 @@ FCS_model labController;
 #include <SRV_Channel/SRV_Channel.h>
 #include <AP_Common/AP_Common.h>
 
-#if MODE_SIMULINK_ENABLED == ENABLED
+#if MODE_SIMULINK_ENABLED
 
 /*
  * Init and run calls for simulink flight mode
@@ -162,7 +162,7 @@ void ModeSimulink::run()
     parameter_data.rpm_4 = (real_T)arg_rpm[3];
     parameter_data.battery_voltage = (real_T)copter.battery.voltage();
     parameter_data.battery_current = (real_T)(copter.battery.current_amps(current) ? current : 0.0F);
-    parameter_data.yaw = (real_T)ahrs.yaw;
+    parameter_data.yaw = (real_T)ahrs.get_yaw_rad();
 
     // Output structures
     out_controllers controller_outputs = {};

@@ -429,7 +429,7 @@ public:
     // end pass-through functions
 };
 
-#if MODE_SIMULINK_ENABLED == ENABLED
+#if MODE_SIMULINK_ENABLED
 class ModeSimulink : public Mode {
 
 public:
@@ -441,7 +441,7 @@ public:
     void run() override;
     void exit() override;
 
-    bool requires_GPS() const override { return false; }
+    bool requires_position() const override { return false; }
     bool has_manual_throttle() const override { return true; }
     bool allows_arming(AP_Arming::Method method) const override { return true; };
     bool is_autopilot() const override { return false; }

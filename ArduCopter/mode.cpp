@@ -37,10 +37,9 @@ Mode *Copter::mode_from_mode_num(const Mode::Number mode)
         case Mode::Number::ACRO:
             return &mode_acro;
 #endif
-#if MODE_SIMULINK_ENABLED == ENABLED
+#if MODE_SIMULINK_ENABLED
         case Mode::Number::SIMULINK:
-            ret = &mode_simulink;
-            break;
+            return &mode_simulink;
 #endif
         case Mode::Number::STABILIZE:
             return &mode_stabilize;

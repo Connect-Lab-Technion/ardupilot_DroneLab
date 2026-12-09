@@ -1103,7 +1103,7 @@ private:
 #if MODE_TURTLE_ENABLED
     ModeTurtle mode_turtle;
 #endif
-#if MODE_SIMULINK_ENABLED == ENABLED
+#if MODE_SIMULINK_ENABLED
     ModeSimulink mode_simulink;
 #endif
 
