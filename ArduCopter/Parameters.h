@@ -616,6 +616,11 @@ public:
     void *mode_zigzag_ptr;
 #endif
 
+#if MODE_SIMULINK_ENABLED
+    // mode-99 (Simulink) safety supervisor parameters, M99_*
+    void *mode_simulink_ptr;
+#endif
+
     // command model parameters
 #if MODE_ACRO_ENABLED || MODE_SPORT_ENABLED
     AC_CommandModel command_model_acro_rp;

@@ -1057,6 +1057,13 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
     // @User: Advanced
     AP_GROUPINFO("SURFTRAK_TC", 5, ParametersG2, surftrak_tc, 1.0),
 
+#if MODE_SIMULINK_ENABLED
+    // @Group: M99
+    // @Path: mode_simulink.cpp
+    // Drone Lab fork: index 40 chosen far from upstream's low var_info2 indices
+    AP_SUBGROUPPTR(mode_simulink_ptr, "M99", 40, ParametersG2, ModeSimulink),
+#endif
+
     // @Param: TKOFF_THR_MAX
     // @DisplayName: Takeoff maximum throttle during take-off ramp up
     // @Description: Takeoff maximum throttle allowed before controllers assume the aircraft is airborne during the takeoff process.
@@ -1217,6 +1224,9 @@ ParametersG2::ParametersG2(void) :
 #endif
 #if MODE_ZIGZAG_ENABLED
     ,mode_zigzag_ptr(&copter.mode_zigzag)
+#endif
+#if MODE_SIMULINK_ENABLED
+    ,mode_simulink_ptr(&copter.mode_simulink)
 #endif
 #if MODE_ACRO_ENABLED || MODE_SPORT_ENABLED
     ,command_model_acro_rp(ACRO_RP_RATE_DEFAULT, ACRO_RP_EXPO_DEFAULT, 0.0f)

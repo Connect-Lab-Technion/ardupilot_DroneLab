@@ -433,8 +433,10 @@ public:
 class ModeSimulink : public Mode {
 
 public:
-    // inherit constructor
-    using Mode::Mode;    
+    ModeSimulink(void);
+
+    // M99_ parameters of the safety supervisor
+    static const struct AP_Param::GroupInfo var_info[];
     Number mode_number() const override { return Number::SIMULINK; }
 
     bool init(bool ignore_checks) override;
@@ -459,7 +461,36 @@ protected:
 private: 
     void arm_motors();
     void disarm_motors();
-    void check_if_received_message_from_dashboard(float threshold_ms);
+    bool check_if_received_message_from_dashboard(uint32_t threshold_ms);
+
+    // ---- mode-99 safety supervisor (see mode_simulink.cpp) ----
+    bool supervisor_start_ok();
+    void supervisor_reset();
+    bool supervisor_check(const float mot[4]);
+    bool supervisor_trip(uint16_t trig, float tilt, float rate, float mmax, float mavg, float acc, float rng);
+    void supervisor_report_peaks();
+
+    AP_Int8  sup_action;          // M99_SUP: 0 off, 1 warn only, 2 cut
+    AP_Float sup_tilt_deg;        // M99_TILT
+    AP_Float sup_rate_dps;        // M99_RATE
+    AP_Float sup_mot_max;         // M99_MOT_MAX
+    AP_Float sup_mot_avg;         // M99_MOT_AVG
+    AP_Float sup_mot_time_s;      // M99_MOT_T
+    AP_Float sup_acc_g;           // M99_ACC
+    AP_Int16 sup_hgt_cm;          // M99_HGT
+    AP_Int16 sup_wd_ms;           // M99_WD_MS
+    AP_Int16 sup_tmax_s;          // M99_TMAX
+    AP_Float sup_start_tilt_deg;  // M99_START_TILT
+
+    uint32_t sup_tilt_ms, sup_rate_ms, sup_motmax_ms, sup_motavg_ms, sup_acc_ms;
+    uint32_t sup_hgt_ms, sup_rnglost_ms;   // start of the current exceedance, 0 = none
+    uint32_t sup_run_start_ms;             // first time the motors ran since entering the mode
+    uint32_t sup_log_ms;
+    uint16_t sup_reported;                 // triggers already announced since entering the mode
+    bool sup_running_prev;
+    bool sup_pk_valid;
+    float sup_pk[6];                       // peaks for the text report: tilt, rate, mmax, mavg, acc, rng
+    float sup_win[6];                      // maxima over the current 100 ms log window
 
     float motor_out_1,motor_out_2,motor_out_3,motor_out_4;
     uint32_t last_throttle_warning_output_ms;

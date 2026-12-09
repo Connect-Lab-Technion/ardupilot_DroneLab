@@ -8,12 +8,346 @@ FCS_model labController;
 #if MODE_SIMULINK_ENABLED
 
 /*
+ * ---------------------------------------------------------------------------
+ * Mode-99 safety supervisor (Drone Lab, added 2026-12-07, ported to Copter-4.7.3 2026-12-09)
+ *
+ * Watches ArduPilot's own attitude estimate, gyro, accelerometer and rangefinder,
+ * and the model's motor commands. It never changes the commands. When a limit is
+ * passed it either disarms and leaves mode 99 (M99_SUP = 2, the cut is latched until
+ * mode 99 is entered again) or only announces and logs the event (M99_SUP = 1).
+ * The checks run only while the motors run (master switch on and a motor command
+ * above zero), so a drone already cut by the master switch is left alone.
+ * Log message M99S (10 Hz) holds the 100 ms maxima of every checked signal.
+ * ---------------------------------------------------------------------------
+ */
+const AP_Param::GroupInfo ModeSimulink::var_info[] = {
+
+    // @Param: _SUP
+    // @DisplayName: Mode-99 supervisor action
+    // @Description: What the mode-99 safety supervisor does when a limit is passed. Cut disarms and leaves mode 99; the cut is latched until mode 99 is entered again. The dashboard watchdog (M99_WD_MS) works in every setting.
+    // @Values: 0:Off,1:Warn and log only,2:Cut
+    // @User: Standard
+    AP_GROUPINFO("_SUP", 1, ModeSimulink, sup_action, 2),
+
+    // @Param: _TILT
+    // @DisplayName: Mode-99 lean angle limit
+    // @Description: Trip when ArduPilot's lean angle stays above this for 50 ms while the motors run. 0 disables.
+    // @Units: deg
+    // @Range: 0 90
+    // @User: Standard
+    AP_GROUPINFO("_TILT", 2, ModeSimulink, sup_tilt_deg, 35),
+
+    // @Param: _RATE
+    // @DisplayName: Mode-99 body rate limit
+    // @Description: Trip when the gyro rate magnitude stays above this for 50 ms while the motors run. 0 disables.
+    // @Units: deg/s
+    // @Range: 0 2000
+    // @User: Standard
+    AP_GROUPINFO("_RATE", 3, ModeSimulink, sup_rate_dps, 300),
+
+    // @Param: _MOT_MAX
+    // @DisplayName: Mode-99 motor-at-limit level
+    // @Description: Trip when any model motor command (0..1) stays at or above this for M99_MOT_T. The model saturates at 0.95. 0 disables.
+    // @Range: 0 1
+    // @User: Standard
+    AP_GROUPINFO("_MOT_MAX", 4, ModeSimulink, sup_mot_max, 0.94f),
+
+    // @Param: _MOT_AVG
+    // @DisplayName: Mode-99 mean motor level
+    // @Description: Trip when the mean of the four motor commands stays above this for M99_MOT_T (hover is about 0.40). 0 disables.
+    // @Range: 0 1
+    // @User: Standard
+    AP_GROUPINFO("_MOT_AVG", 5, ModeSimulink, sup_mot_avg, 0.75f),
+
+    // @Param: _MOT_T
+    // @DisplayName: Mode-99 motor-limit time
+    // @Description: How long M99_MOT_MAX or M99_MOT_AVG must hold before tripping.
+    // @Units: s
+    // @Range: 0.1 5
+    // @User: Standard
+    AP_GROUPINFO("_MOT_T", 6, ModeSimulink, sup_mot_time_s, 0.5f),
+
+    // @Param: _ACC
+    // @DisplayName: Mode-99 impact limit
+    // @Description: Trip when the filtered accelerometer magnitude exceeds this (in g) for 5 ms while the motors run. 0 disables.
+    // @Units: gravities
+    // @Range: 0 16
+    // @User: Standard
+    AP_GROUPINFO("_ACC", 7, ModeSimulink, sup_acc_g, 4.0f),
+
+    // @Param: _HGT
+    // @DisplayName: Mode-99 height ceiling
+    // @Description: Trip when the downward rangefinder reads above this, or out of range high, for 50 ms, or has no data for 500 ms, while the motors run. Also used by the start check. 0 disables all rangefinder checks.
+    // @Units: cm
+    // @Range: 0 1000
+    // @User: Standard
+    AP_GROUPINFO("_HGT", 8, ModeSimulink, sup_hgt_cm, 150),
+
+    // @Param: _WD_MS
+    // @DisplayName: Mode-99 dashboard watchdog
+    // @Description: Leave mode 99 (disarm) when no DASHBOARD_TO_DRONE message arrived for this long. The dashboard sends at 10 Hz. Constrained to 100..2000 ms; works whatever M99_SUP is.
+    // @Units: ms
+    // @Range: 100 2000
+    // @User: Standard
+    AP_GROUPINFO("_WD_MS", 9, ModeSimulink, sup_wd_ms, 500),
+
+    // @Param: _TMAX
+    // @DisplayName: Mode-99 flight time limit
+    // @Description: Trip this long after the motors first ran since entering mode 99. 0 disables.
+    // @Units: s
+    // @Range: 0 600
+    // @User: Standard
+    AP_GROUPINFO("_TMAX", 10, ModeSimulink, sup_tmax_s, 0),
+
+    // @Param: _START_TILT
+    // @DisplayName: Mode-99 start lean limit
+    // @Description: Refuse to enter mode 99 (with M99_SUP = 2) when leaning more than this, or when the rangefinder reads more than 30 cm. 0 disables the lean part.
+    // @Units: deg
+    // @Range: 0 90
+    // @User: Standard
+    AP_GROUPINFO("_START_TILT", 11, ModeSimulink, sup_start_tilt_deg, 10),
+
+    AP_GROUPEND
+};
+
+ModeSimulink::ModeSimulink(void) : Mode()
+{
+    AP_Param::setup_object_defaults(this, var_info);
+}
+
+// trigger bits, also logged in M99S.Trig
+enum : uint16_t {
+    SUP_TILT     = 1U << 0,
+    SUP_RATE     = 1U << 1,
+    SUP_MOT_MAX  = 1U << 2,
+    SUP_MOT_AVG  = 1U << 3,
+    SUP_ACC      = 1U << 4,
+    SUP_HGT      = 1U << 5,
+    SUP_RNG_LOST = 1U << 6,
+    SUP_TIME     = 1U << 7,
+};
+
+// true once cond has held for at least hold_ms; since = start of the current exceedance (0 = none)
+static bool sup_held(bool cond, uint32_t now, uint32_t &since, uint32_t hold_ms)
+{
+    if (!cond) {
+        since = 0;
+        return false;
+    }
+    if (since == 0) {
+        since = now;
+    }
+    return now - since >= hold_ms;
+}
+
+static float sup_lean_deg(const AP_AHRS &a)
+{
+    return degrees(acosf(constrain_float(a.cos_roll() * a.cos_pitch(), -1.0f, 1.0f)));
+}
+
+void ModeSimulink::supervisor_reset()
+{
+    sup_tilt_ms = sup_rate_ms = sup_motmax_ms = sup_motavg_ms = sup_acc_ms = 0;
+    sup_hgt_ms = sup_rnglost_ms = 0;
+    sup_run_start_ms = 0;
+    sup_log_ms = 0;
+    sup_reported = 0;
+    sup_running_prev = false;
+    sup_pk_valid = false;
+    for (uint8_t i = 0; i < 6; i++) {
+        sup_pk[i] = 0.0f;
+        sup_win[i] = 0.0f;
+    }
+}
+
+// start check: level and on the ground. false = refuse to enter mode 99
+bool ModeSimulink::supervisor_start_ok()
+{
+    if (sup_action <= 0) {
+        return true;
+    }
+    bool ok = true;
+    const float lean = sup_lean_deg(ahrs);
+    if (sup_start_tilt_deg > 0 && lean > sup_start_tilt_deg) {
+        gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP: not level (%.0f deg)", (double)lean);
+        ok = false;
+    }
+    if (sup_hgt_cm > 0) {
+        const RangeFinder::Status rs = copter.rangefinder.status_orient(ROTATION_PITCH_270);
+        const float rng = copter.rangefinder.distance_orient(ROTATION_PITCH_270) * 100.0f;
+        if (rs == RangeFinder::Status::OutOfRangeHigh || (rs == RangeFinder::Status::Good && rng > 30.0f)) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP: not on ground (%.0f cm)", (double)rng);
+            ok = false;
+        }
+    }
+    if (!ok && sup_action >= 2) {
+        gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP: mode 99 refused");
+        return false;
+    }
+    return true;
+}
+
+void ModeSimulink::supervisor_report_peaks()
+{
+    if (!sup_pk_valid) {
+        return;
+    }
+    // t: lean deg, r: rate deg/s, m: max/mean motor, a: accel g, h: rangefinder cm
+    gcs().send_text(MAV_SEVERITY_INFO, "M99 pk t%.0f r%.0f m%.2f/%.2f a%.1f h%.0f",
+                    (double)sup_pk[0], (double)sup_pk[1], (double)sup_pk[2], (double)sup_pk[3],
+                    (double)sup_pk[4], (double)sup_pk[5]);
+    sup_pk_valid = false;
+    for (uint8_t i = 0; i < 6; i++) {
+        sup_pk[i] = 0.0f;
+    }
+}
+
+// called every loop after the model step; true = the mode was left (motors cut)
+bool ModeSimulink::supervisor_check(const float mot[4])
+{
+    if (sup_action <= 0) {
+        return false;
+    }
+    const uint32_t now = AP_HAL::millis();
+
+    float mmax = 0.0f, msum = 0.0f;
+    for (uint8_t i = 0; i < 4; i++) {
+        mmax = MAX(mmax, mot[i]);
+        msum += mot[i];
+    }
+    const float mavg = msum * 0.25f;
+    const bool running = (ref_master_switch != 0) && (mmax > 0.01f);
+
+    const float tilt = sup_lean_deg(ahrs);
+    const float rate = degrees(ahrs.get_gyro().length());
+    const float acc = ahrs.get_accel().length() / GRAVITY_MSS;
+    const RangeFinder::Status rs = copter.rangefinder.status_orient(ROTATION_PITCH_270);
+    const float rng = copter.rangefinder.distance_orient(ROTATION_PITCH_270) * 100.0f;
+    const float v[6] = {tilt, rate, mmax, mavg, acc, rng};
+
+    uint16_t trig = 0;
+    if (running) {
+        if (sup_run_start_ms == 0) {
+            sup_run_start_ms = now;
+        }
+        for (uint8_t i = 0; i < 6; i++) {
+            sup_pk[i] = MAX(sup_pk[i], v[i]);
+        }
+        sup_pk_valid = true;
+
+        const uint32_t mot_ms = (uint32_t)(constrain_float(sup_mot_time_s, 0.1f, 5.0f) * 1000.0f);
+        if (sup_tilt_deg > 0 && sup_held(tilt > sup_tilt_deg, now, sup_tilt_ms, 50)) {
+            trig |= SUP_TILT;
+        }
+        if (sup_rate_dps > 0 && sup_held(rate > sup_rate_dps, now, sup_rate_ms, 50)) {
+            trig |= SUP_RATE;
+        }
+        if (sup_mot_max > 0 && sup_held(mmax >= sup_mot_max, now, sup_motmax_ms, mot_ms)) {
+            trig |= SUP_MOT_MAX;
+        }
+        if (sup_mot_avg > 0 && sup_held(mavg > sup_mot_avg, now, sup_motavg_ms, mot_ms)) {
+            trig |= SUP_MOT_AVG;
+        }
+        if (sup_acc_g > 0 && sup_held(acc > sup_acc_g, now, sup_acc_ms, 5)) {
+            trig |= SUP_ACC;
+        }
+        if (sup_hgt_cm > 0) {
+            const bool high = (rs == RangeFinder::Status::OutOfRangeHigh) ||
+                              (rs == RangeFinder::Status::Good && rng > sup_hgt_cm);
+            if (sup_held(high, now, sup_hgt_ms, 50)) {
+                trig |= SUP_HGT;
+            }
+            const bool lost = (rs == RangeFinder::Status::NotConnected) || (rs == RangeFinder::Status::NoData);
+            if (sup_held(lost, now, sup_rnglost_ms, 500)) {
+                trig |= SUP_RNG_LOST;
+            }
+        }
+        if (sup_tmax_s > 0 && (now - sup_run_start_ms) >= (uint32_t)sup_tmax_s * 1000U) {
+            trig |= SUP_TIME;
+        }
+    } else {
+        sup_tilt_ms = sup_rate_ms = sup_motmax_ms = sup_motavg_ms = sup_acc_ms = 0;
+        sup_hgt_ms = sup_rnglost_ms = 0;
+        if (sup_running_prev) {
+            // motors stopped by the dashboard: report this flight's peaks
+            supervisor_report_peaks();
+        }
+    }
+    sup_running_prev = running;
+
+    // 10 Hz log of the 100 ms maxima
+    for (uint8_t i = 0; i < 6; i++) {
+        sup_win[i] = MAX(sup_win[i], v[i]);
+    }
+#if HAL_LOGGING_ENABLED
+    if (now - sup_log_ms >= 100) {
+        sup_log_ms = now;
+        AP::logger().Write("M99S", "TimeUS,Tilt,Rate,MMax,MAvg,Acc,Rng,Run,Trig", "QffffffBH",
+                           AP_HAL::micros64(),
+                           (double)sup_win[0], (double)sup_win[1], (double)sup_win[2],
+                           (double)sup_win[3], (double)sup_win[4], (double)sup_win[5],
+                           (uint8_t)running, (uint16_t)trig);
+        for (uint8_t i = 0; i < 6; i++) {
+            sup_win[i] = 0.0f;
+        }
+    }
+#endif
+
+    if (trig == 0) {
+        return false;
+    }
+    return supervisor_trip(trig, tilt, rate, mmax, mavg, acc, rng);
+}
+
+bool ModeSimulink::supervisor_trip(uint16_t trig, float tilt, float rate, float mmax, float mavg, float acc, float rng)
+{
+    const bool cut = sup_action >= 2;
+    const uint16_t fresh = trig & ~sup_reported;
+    if (fresh != 0) {
+        sup_reported |= fresh;
+        const char *what = cut ? "CUT" : "WARN";
+        if (fresh & SUP_TILT) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: lean %.0f deg", what, (double)tilt);
+        } else if (fresh & SUP_RATE) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: rate %.0f deg/s", what, (double)rate);
+        } else if (fresh & SUP_MOT_MAX) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: motor at limit %.2f", what, (double)mmax);
+        } else if (fresh & SUP_MOT_AVG) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: mean motor %.2f", what, (double)mavg);
+        } else if (fresh & SUP_ACC) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: impact %.1f g", what, (double)acc);
+        } else if (fresh & SUP_HGT) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: height %.0f cm", what, (double)rng);
+        } else if (fresh & SUP_RNG_LOST) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: rangefinder lost", what);
+        } else if (fresh & SUP_TIME) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: time limit", what);
+        }
+#if HAL_LOGGING_ENABLED
+        AP::logger().Write_Error(LogErrorSubsystem::CRASH_CHECK, LogErrorCode::CRASH_CHECK_LOSS_OF_CONTROL);
+#endif
+    }
+    if (!cut) {
+        return false;
+    }
+    exit();
+    set_mode(Mode::Number::STABILIZE, ModeReason::CRASH_FAILSAFE);
+    return true;
+}
+
+/*
  * Init and run calls for simulink flight mode
  */
 
 // simulink_init - initialise lab controller
 bool ModeSimulink::init(bool ignore_checks)
 {
+    // safety supervisor: start only when level and on the ground
+    supervisor_reset();
+    if (!supervisor_start_ok()) {
+        return false;
+    }
+
     // initialise the lab controller
     labController.initialize();
 
@@ -55,18 +389,20 @@ bool ModeSimulink::init(bool ignore_checks)
     return true;
 }
 
-void ModeSimulink::check_if_received_message_from_dashboard(float threshold_ms)
+bool ModeSimulink::check_if_received_message_from_dashboard(uint32_t threshold_ms)
 {
-    uint32_t dashboard_msg_time = AP_HAL::millis() - last_dashboard_msg_ms;
-    if (dashboard_msg_time > threshold_ms)
+    const uint32_t dashboard_msg_time = AP_HAL::millis() - last_dashboard_msg_ms;
+    if (dashboard_msg_time <= threshold_ms)
     {
-        // Send a warning message to the GCS
-        gcs().send_text(MAV_SEVERITY_WARNING, "SIMULINK: no message from dashboard in: %f ms", double(dashboard_msg_time));
-        // Run internal exit function
-        exit();
-        // Switch back to the default mode
-        set_mode(Mode::Number::STABILIZE, ModeReason::GCS_COMMAND);
+        return false;
     }
+    // Send a warning message to the GCS
+    gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP CUT: no dashboard msg %u ms", (unsigned)dashboard_msg_time);
+    // Run internal exit function
+    exit();
+    // Switch back to the default mode
+    set_mode(Mode::Number::STABILIZE, ModeReason::GCS_FAILSAFE);
+    return true;
 }
 
 // simulink_run - runs the simulink controller
@@ -74,7 +410,10 @@ void ModeSimulink::check_if_received_message_from_dashboard(float threshold_ms)
 void ModeSimulink::run()
 {
     // check if we have received a message from the dashboard within a given time, otherwise exit
-    check_if_received_message_from_dashboard(2000); // 2 seconds
+    // dashboard watchdog, M99_WD_MS (was a fixed 2000 ms)
+    if (check_if_received_message_from_dashboard((uint32_t)constrain_int16(sup_wd_ms, 100, 2000))) {
+        return;
+    }
 
     ////////////////////////////////////////////////////////
     // Prepare the arguments for the controller, given by the generated ert_main ------------
@@ -173,6 +512,15 @@ void ModeSimulink::run()
     // Step the model with new structure interface
     labController.step(&dashboard_data, &parameter_data,
                        &controller_outputs, &estimator_outputs, &sensor_outputs);
+
+    // safety supervisor: watches only, never changes the commands; may disarm and leave the mode
+    {
+        const float sup_mot[4] = {(float)controller_outputs.motor1, (float)controller_outputs.motor2,
+                                  (float)controller_outputs.motor3, (float)controller_outputs.motor4};
+        if (supervisor_check(sup_mot)) {
+            return;
+        }
+    }
 
     // PWM output is between 1000 and 2000 (0% - 100%)
     motor_out_1 = (float)controller_outputs.motor1 * 1000 + 1000;
@@ -282,6 +630,8 @@ void ModeSimulink::send_drone_to_dashboard(uint8_t chan)
 
 void ModeSimulink::exit()
 {
+    supervisor_report_peaks();
+
     disarm_motors();
 
     // turn off notify leds
