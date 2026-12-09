@@ -1,12 +1,9 @@
 #pragma once
 
-#include "AP_Proximity.h"
+#include "AP_Proximity_config.h"
 
-#ifndef AP_PROXIMITY_CYGBOT_ENABLED
-#define AP_PROXIMITY_CYGBOT_ENABLED HAL_PROXIMITY_ENABLED
-#endif
+#if AP_PROXIMITY_CYGBOT_ENABLED
 
-#if (HAL_PROXIMITY_ENABLED && AP_PROXIMITY_CYGBOT_ENABLED)
 #include "AP_Proximity_Backend_Serial.h"
 
 #define CYGBOT_MAX_MSG_SIZE            350
@@ -33,8 +30,8 @@ public:
     void update(void) override;
 
     // get maximum and minimum distances (in meters) of sensor
-    float distance_max() const override { return CYGBOT_MAX_RANGE_M; }
-    float distance_min() const override { return CYGBOT_MIN_RANGE_M; }
+    float distance_max_m() const override { return CYGBOT_MAX_RANGE_M; }
+    float distance_min_m() const override { return CYGBOT_MIN_RANGE_M; }
 
 private:
 
@@ -84,4 +81,4 @@ private:
 
 };
 
-#endif // HAL_PROXIMITY_ENABLED
+#endif // AP_PROXIMITY_CYGBOT_ENABLED

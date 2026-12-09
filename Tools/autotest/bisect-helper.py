@@ -1,6 +1,10 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 '''A helper script for bisecting common problems when working with ArduPilot
+
+When running bisections, you should
+
+export SITL_PANIC_EXIT=1
 
 Bisect between a commit which builds and one which doesn't,
 finding the first commit which broke the build with a
@@ -20,7 +24,8 @@ git bisect reset
 git bisect good a7647e77d9 &&
   git bisect bad 153ad9539866f8d93a99e9998118bb090d2f747f &&
   git bisect run /tmp/bisect-helper.py --build \
-    --waf-configure-arg="--board bebop"
+    --waf-configure-arg="--board pixflamingo" \
+    --build-failure-string="note: this is the location of the previous definition"
 
 # Use a failing test to work out which commit broke things:
 cp Tools/autotest/bisect-helper.py /tmp
@@ -63,13 +68,11 @@ import traceback
 
 
 def get_exception_stacktrace(e):
-    if sys.version_info[0] >= 3:
-        ret = "%s\n" % e
-        ret += ''.join(traceback.format_exception(type(e),
-                                                  value=e,
-                                                  tb=e.__traceback__))
-        return ret
-    return traceback.format_exc(e)
+    ret = "%s\n" % e
+    ret += ''.join(traceback.format_exception(type(e),
+                                              value=e,
+                                              tb=e.__traceback__))
+    return ret
 
 
 class Bisect(object):
@@ -115,7 +118,6 @@ class Bisect(object):
         '''run cmd_list, spewing and setting output in self'''
         self.progress("Running (%s)" % " ".join(cmd_list))
         p = subprocess.Popen(cmd_list,
-                             bufsize=1,
                              stdin=None,
                              close_fds=True,
                              stdout=subprocess.PIPE,
@@ -130,7 +132,7 @@ class Bisect(object):
                     # select not available on Windows... probably...
                 time.sleep(0.1)
                 continue
-            if type(x) == bytes:
+            if isinstance(x, bytes):
                 x = x.decode('utf-8')
             self.program_output += x
             x = x.rstrip()
@@ -184,6 +186,10 @@ class BisectBuild(Bisect):
         super(BisectBuild, self).__init__(opts)
 
     def run(self):
+        if self.opts.build_failure_string is None:
+            self.progress("--build-failure-string is required when using --build")
+            self.exit_abort()
+
         self.update_submodules()
         self.build()  # may exit with skip or fail
         self.exit_pass()
@@ -273,7 +279,7 @@ class BisectCITest(Bisect):
 
             if code == self.exit_fail_code():
                 with open("/tmp/fail-counts", "a") as f:
-                    print("Failed on run %u" % (i+1,), file=f)
+                    f.write("Failed on run %u\n" % (i+1,))
             if ignore:
                 self.progress("Ignoring this run")
                 continue
@@ -281,6 +287,8 @@ class BisectCITest(Bisect):
                 break
 
         self.git_reset()
+
+        self.progress("Exit code is %u" % code)
 
         sys.exit(code)
 
@@ -294,8 +302,7 @@ if __name__ == '__main__':
                       help="Help bisect a build failure")
     parser.add_option("--build-failure-string",
                       type='string',
-                      default=None,
-                      help="If supplied, must be present in"
+                      help="Must be present in"
                       "build output to count as a failure")
 
     group_autotest = optparse.OptionGroup(parser, "Run-AutoTest Options")

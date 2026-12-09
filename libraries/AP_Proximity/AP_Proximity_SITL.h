@@ -1,12 +1,13 @@
 #pragma once
 
+#include "AP_Proximity_config.h"
+
+#if AP_PROXIMITY_SITL_ENABLED
+
 #include "AP_Proximity.h"
 
-#if HAL_PROXIMITY_ENABLED
 #include "AP_Proximity_Backend.h"
-#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
 #include <SITL/SITL.h>
-#include <AC_Fence/AC_PolyFence_loader.h>
 #include <AP_Common/Location.h>
 
 class AP_Proximity_SITL : public AP_Proximity_Backend
@@ -20,21 +21,20 @@ public:
     void update(void) override;
 
     // get maximum and minimum distances (in meters) of sensor
-    float distance_max() const override;
-    float distance_min() const override;
+    float distance_max_m() const override;
+    float distance_min_m() const override;
 
-    // get distance upwards in meters. returns true on success
-    bool get_upward_distance(float &distance) const override;
+    // get distance_m upwards in meters. returns true on success
+    bool get_upward_distance(float &distance_m) const override;
 
 private:
     SITL::SIM *sitl;
     AP_Float *fence_alt_max;
     Location current_loc;
 
-    // get distance in meters to fence in a particular direction in degrees (0 is forward, angles increase in the clockwise direction)
-    bool get_distance_to_fence(float angle_deg, float &distance) const;
+    // get distance_m in meters to fence in a particular direction in degrees (0 is forward, angles increase in the clockwise direction)
+    bool get_distance_to_fence(float angle_deg, float &distance_m) const;
 
 };
-#endif // CONFIG_HAL_BOARD
 
-#endif // HAL_PROXIMITY_ENABLED
+#endif // AP_PROXIMITY_SITL_ENABLED

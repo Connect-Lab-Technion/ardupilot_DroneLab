@@ -31,6 +31,9 @@ char keyword_manual[]              = "manual";
 char keyword_global[]              = "global";
 char keyword_creation[]            = "creation";
 char keyword_manual_operator[]     = "manual_operator";
+char keyword_operator_getter[]     = "operator_getter";
+char keyword_field_valid_mask[]    = "valid_mask";
+
 
 // attributes (should include the leading ' )
 char keyword_attr_enum[]    = "'enum";
@@ -67,7 +70,7 @@ enum error_codes {
 
 struct header {
   struct header *next;
-  char *name; // name of the header to include (not sanatized)
+  char *name; // name of the header to include (not sanitized)
   int line; // line of the file declared on
   char *dependency;
 };
@@ -137,7 +140,17 @@ enum operator_type {
   OP_SUB  = (1U << 1),
   OP_MUL  = (1U << 2),
   OP_DIV  = (1U << 3),
-  OP_MANUAL = (1U << 4),
+  OP_MOD  = (1U << 4),
+  OP_BAND = (1U << 5),
+  OP_BOR  = (1U << 6),
+  OP_BXOR = (1U << 7),
+  OP_SHL  = (1U << 8),
+  OP_SHR  = (1U << 9),
+  OP_EQ   = (1U << 10),
+  OP_LT   = (1U << 11),
+  OP_LE   = (1U << 12),
+  OP_BNOT = (1U << 13),
+  OP_MANUAL = (1U << 14),
   OP_LAST
 };
 
@@ -156,7 +169,7 @@ struct range_check {
 enum type_flags {
   TYPE_FLAGS_NULLABLE = (1U << 1),
   TYPE_FLAGS_ENUM     = (1U << 2),
-  TYPE_FLAGS_REFERNCE = (1U << 3),
+  TYPE_FLAGS_REFERENCE = (1U << 3),
   TYPE_FLAGS_NO_RANGE_CHECK = (1U << 4),
 };
 
@@ -168,11 +181,15 @@ struct type {
   union {
     struct ud {
       char *name;
-      char *sanatized_name;
+      char *sanitized_name;
     } ud;
     char *enum_name;
     char *literal;
   } data;
+  struct {
+    char *name;
+    char *value;
+  } valid_mask;
 };
 
 int TRACE_LEVEL = 0;
@@ -303,7 +320,7 @@ void handle_header(void) {
   node->name = (char *)allocate(strlen(name) + 1);
   strcpy(node->name, name);
 
-  // add depedns
+  // add depends
   char * key_word = next_token();
   char *depends = NULL;
   if (key_word != NULL) {
@@ -345,13 +362,14 @@ struct argument {
 struct method {
   struct method * next;
   char *name;
-  char *sanatized_name;  // sanatized name of the C++ singleton
+  char *sanitized_name;  // sanitized name of the C++ singleton
   char *rename; // (optional) used for scripting access
-  char *deprecate; // (optional) issue deprecateion warning string on first call
+  char *deprecate; // (optional) issue deprecation warning string on first call
   int line; // line declared on
   struct type return_type;
   struct argument * arguments;
   uint32_t flags; // filled out with TYPE_FLAGS
+  char *dependency;
 };
 
 enum alias_type {
@@ -366,7 +384,9 @@ struct method_alias {
   char *alias;
   int line;
   int num_args;
+  int num_ret;
   enum alias_type type;
+  char *dependency;
 };
 
 struct userdata_field {
@@ -377,6 +397,7 @@ struct userdata_field {
   int line; // line declared on
   unsigned int access_flags;
   char * array_len; // literal array length
+  char *dependency;
 };
 
 enum userdata_flags {
@@ -395,7 +416,7 @@ struct userdata_enum {
 struct userdata {
   struct userdata * next;
   char *name;  // name of the C++ singleton
-  char *sanatized_name;  // sanatized name of the C++ singleton
+  char *sanitized_name;  // sanitized name of the C++ singleton
   char *rename; // (optional) used for scripting access
   struct userdata_field *fields;
   struct method *methods;
@@ -407,6 +428,7 @@ struct userdata {
   char *dependency;
   char *creation; // name of a manual creation function if set, note that this will not be used internally
   int creation_args; // number of args for custom creation function
+  char *operator_getter; // Custom function to get values for use in operators
 };
 
 static struct userdata *parsed_userdata;
@@ -421,7 +443,7 @@ void sanitize_character(char **str, char character) {
   }
 }
 
-void sanatize_name(char **dest, char *src) {
+void sanitize_name(char **dest, char *src) {
   *dest = (char *)allocate(strlen(src) + 1);
   strcpy(*dest, src);
 
@@ -495,6 +517,11 @@ unsigned int parse_access_flags(struct type * type) {
             error(ERROR_INTERNAL, "Can't access a NONE type");
         }
       }
+    } else if (strcmp(state.token, keyword_field_valid_mask) == 0) {
+      char * name = next_token();
+      string_copy(&(type->valid_mask.name), name);
+      char * value = next_token();
+      string_copy(&(type->valid_mask.value), value);
     } else {
       error(ERROR_UNKNOWN_KEYWORD, "Unknown access provided: %s", state.token);
       break;
@@ -555,7 +582,7 @@ int parse_type(struct type *type, const uint32_t restrictions, enum range_check_
       }
       type->flags |= TYPE_FLAGS_NULLABLE;
     } else if (strcmp(attribute, keyword_attr_reference) == 0) {
-      type->flags |= TYPE_FLAGS_REFERNCE;
+      type->flags |= TYPE_FLAGS_REFERENCE;
     } else if (strcmp(attribute, keyword_attr_no_range_check) == 0) {
       type->flags |= TYPE_FLAGS_NO_RANGE_CHECK;
     } else {
@@ -564,8 +591,8 @@ int parse_type(struct type *type, const uint32_t restrictions, enum range_check_
     attribute[0] = 0;
   }
 
-  if ((type->access == ACCESS_REFERENCE) && ((type->flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERNCE)) == 0)) {
-      error(ERROR_USERDATA, "Only support refences access will 'Null or 'Ref keyword");
+  if ((type->access == ACCESS_REFERENCE) && ((type->flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE)) == 0)) {
+      error(ERROR_USERDATA, "Only support references access with 'Null or 'Ref keyword");
   }
 
   if (strcmp(data_type, keyword_boolean) == 0) {
@@ -608,7 +635,7 @@ int parse_type(struct type *type, const uint32_t restrictions, enum range_check_
       type->type = TYPE_USERDATA;
     }
     string_copy(&(type->data.ud.name), data_type);
-    sanatize_name(&(type->data.ud.sanatized_name), type->data.ud.name);
+    sanitize_name(&(type->data.ud.sanitized_name), type->data.ud.name);
   }
 
   // only allow no range check on float, int32 and uint32
@@ -629,7 +656,7 @@ int parse_type(struct type *type, const uint32_t restrictions, enum range_check_
   }
 
   // sanity check that only supported types are nullable
-  if (type->flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERNCE)) {
+  if (type->flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE)) {
     // a switch is a very verbose way to do this, but forces users to consider new types added
     switch (type->type) {
       case TYPE_FLOAT:
@@ -657,7 +684,7 @@ int parse_type(struct type *type, const uint32_t restrictions, enum range_check_
   }
 
   // add range checks, unless disabled or a nullable type
-  if (range_type != RANGE_CHECK_NONE && !(type->flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERNCE | TYPE_FLAGS_NO_RANGE_CHECK))) {
+  if (range_type != RANGE_CHECK_NONE && !(type->flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE | TYPE_FLAGS_NO_RANGE_CHECK))) {
     switch (type->type) {
       case TYPE_FLOAT:
       case TYPE_INT8_T:
@@ -719,11 +746,20 @@ void handle_userdata_field(struct userdata *data) {
   }
   if (field != NULL) {
     char *token = next_token();
-    if (strcmp(token, keyword_rename) != 0) {
+    if (strcmp(token, keyword_rename) == 0) {
+      char *rename = next_token();
+      string_copy(&(field->rename), rename);
+
+    } else if (strcmp(token, keyword_depends) == 0) {
+      char *dependency = strtok(NULL, "");
+      if (dependency == NULL) {
+        error(ERROR_USERDATA, "Expected dependency string for %s %s on line", data->name, field_name, state.line_num);
+      }
+      string_copy(&(field->dependency), dependency);
+
+    } else {
       error(ERROR_USERDATA, "Field %s already exists in userdata %s (declared on %d)", field_name, data->name, field->line);
     }
-    char *rename = next_token();
-    string_copy(&(field->rename), rename);
     return;
   }
 
@@ -796,6 +832,15 @@ void handle_method(struct userdata *node) {
       }
       string_copy(&(method->deprecate), deprecate);
       return;
+
+    } else if (strcmp(token, keyword_depends) == 0) {
+      char *dependency = strtok(NULL, "");
+      if (dependency == NULL) {
+        error(ERROR_USERDATA, "Expected dependency string for %s %s on line", parent_name, name, state.line_num);
+      }
+      string_copy(&(method->dependency), dependency);
+      return;
+
     }
     error(ERROR_USERDATA, "Method %s already exists for %s (declared on %d)", name, parent_name, method->line);
   }
@@ -813,7 +858,7 @@ void handle_method(struct userdata *node) {
   method->next = node->methods;
   node->methods = method;
   string_copy(&(method->name), name);
-  sanatize_name(&(method->sanatized_name), name);
+  sanitize_name(&(method->sanitized_name), name);
   method->line = state.line_num;
 
   parse_type(&(method->return_type), TYPE_RESTRICTION_NONE, RANGE_CHECK_NONE);
@@ -827,14 +872,14 @@ void handle_method(struct userdata *node) {
     if ((method->return_type.type != TYPE_BOOLEAN) && (arg_type.flags & TYPE_FLAGS_NULLABLE)) {
       error(ERROR_USERDATA, "Nullable arguments are only available on a boolean method");
     }
-    if ((method->return_type.type == TYPE_BOOLEAN) && (arg_type.flags & TYPE_FLAGS_REFERNCE)) {
+    if ((method->return_type.type == TYPE_BOOLEAN) && (arg_type.flags & TYPE_FLAGS_REFERENCE)) {
       error(ERROR_USERDATA, "Use Nullable arguments on a boolean method, not 'Ref");
     }
     if (arg_type.flags & TYPE_FLAGS_NULLABLE) {
       method->flags |= TYPE_FLAGS_NULLABLE;
     }
-    if (arg_type.flags & TYPE_FLAGS_REFERNCE) {
-      method->flags |= TYPE_FLAGS_REFERNCE;
+    if (arg_type.flags & TYPE_FLAGS_REFERENCE) {
+      method->flags |= TYPE_FLAGS_REFERENCE;
     }
     struct argument * arg = allocate(sizeof(struct argument));
     memcpy(&(arg->type), &arg_type, sizeof(struct type));
@@ -876,7 +921,27 @@ void handle_manual(struct userdata *node, enum alias_type type) {
       error(ERROR_SINGLETON, "Expected number of args for manual method %s %s", node->name, name);
     }
     alias->num_args = atoi(num_args);
+
+    char *num_ret = next_token();
+    if (num_ret == NULL) {
+      error(ERROR_SINGLETON, "Expected number of returns for manual method %s %s", node->name, name);
+    }
+    alias->num_ret = atoi(num_ret);
   }
+
+  char *depends_keyword = next_token();
+  if (depends_keyword != NULL) {
+    if (strcmp(depends_keyword, keyword_depends) != 0) {
+      error(ERROR_SINGLETON, "Expected depends keyword for manual method %s %s, got: %s", node->name, name, depends_keyword);
+    } else {
+      char *dependency = strtok(NULL, "");
+      if (dependency == NULL) {
+        error(ERROR_USERDATA, "Expected dependency string for global %s on line", name, state.line_num);
+      }
+      string_copy(&(alias->dependency), dependency);
+    }
+  }
+
   alias->next = node->method_aliases;
   node->method_aliases = alias;
 }
@@ -902,6 +967,26 @@ void handle_operator(struct userdata *data) {
     operation = OP_MUL;
   } else if (strcmp(operator, "/") == 0) {
     operation = OP_DIV;
+  } else if (strcmp(operator, "%") == 0) {
+    operation = OP_MOD;
+  } else if (strcmp(operator, "&") == 0) {
+    operation = OP_BAND;
+  } else if (strcmp(operator, "|") == 0) {
+    operation = OP_BOR;
+  } else if (strcmp(operator, "^") == 0) {
+    operation = OP_BXOR;
+  } else if (strcmp(operator, "<<") == 0) {
+    operation = OP_SHL;
+  } else if (strcmp(operator, ">>") == 0) {
+    operation = OP_SHR;
+  } else if (strcmp(operator, "==") == 0) {
+    operation = OP_EQ;
+  } else if (strcmp(operator, "<") == 0) {
+    operation = OP_LT;
+  } else if (strcmp(operator, "<=") == 0) {
+    operation = OP_LE;
+  } else if (strcmp(operator, "~") == 0) {
+    operation = OP_BNOT;
   } else {
     error(ERROR_USERDATA, "Unknown operation type: %s", operator);
   }
@@ -937,7 +1022,7 @@ void handle_userdata(void) {
     node->ud_type = UD_USERDATA;
     node->name = (char *)allocate(strlen(name) + 1);
     strcpy(node->name, name);
-    sanatize_name(&(node->sanatized_name), node->name);
+    sanitize_name(&(node->sanitized_name), node->name);
     node->next = parsed_userdata;
     parsed_userdata = node;
   } else {
@@ -1000,6 +1085,16 @@ void handle_userdata(void) {
     handle_manual(node, ALIAS_TYPE_MANUAL_OPERATOR);
     node->operations |= OP_MANUAL;
 
+  } else if (strcmp(type, keyword_operator_getter) == 0) {
+      if (node->operator_getter != NULL) {
+        error(ERROR_USERDATA, "Userdata only support a single getter string");
+      }
+      char *name = next_token();
+      if (name == NULL) {
+        error(ERROR_USERDATA, "Expected a getter string for %s",node->name);
+      }
+      string_copy(&(node->operator_getter), name);
+
   } else {
     error(ERROR_USERDATA, "Unknown or unsupported type for userdata: %s", type);
   }
@@ -1027,7 +1122,7 @@ void handle_singleton(void) {
     node->ud_type = UD_SINGLETON;
     node->name = (char *)allocate(strlen(name) + 1);
     strcpy(node->name, name);
-    sanatize_name(&(node->sanatized_name), node->name);
+    sanitize_name(&(node->sanitized_name), node->name);
     node->next = parsed_singletons;
     parsed_singletons = node;
   }
@@ -1105,7 +1200,7 @@ void handle_ap_object(void) {
     node->ud_type = UD_AP_OBJECT;
     node->name = (char *)allocate(strlen(name) + 1);
     strcpy(node->name, name);
-    sanatize_name(&(node->sanatized_name), node->name);
+    sanitize_name(&(node->sanitized_name), node->name);
     node->next = parsed_ap_objects;
     parsed_ap_objects = node;
   }
@@ -1148,8 +1243,11 @@ void handle_ap_object(void) {
   } else if (strcmp(type, keyword_manual) == 0) {
     handle_manual(node, ALIAS_TYPE_MANUAL);
 
+  } else if (strcmp(type, keyword_field) == 0) {
+    handle_userdata_field(node);
+
   } else {
-    error(ERROR_SINGLETON, "AP_Objects only support renames, methods, semaphore or manual keywords (got %s)", type);
+    error(ERROR_SINGLETON, "AP_Objects only support renames, methods, field, semaphore or manual keywords (got %s)", type);
   }
 
   // check that we didn't just add 2 singleton flags
@@ -1213,6 +1311,24 @@ void end_dependency(FILE *f, const char *dependency) {
   }
 }
 
+int should_emit_creation(struct userdata * data) {
+    if (data->creation || data->methods) {
+      // Custom creation or methods, if not specifically disabled
+      return !(data->creation && data->creation_args == -1);
+    } else {
+      // Don't expose creation function for items with only read-only fields
+      struct userdata_field * field = data->fields;
+      while(field) {
+        if (field->access_flags & ACCESS_FLAG_WRITE) {
+          return TRUE;
+          break;
+        }
+        field = field->next;
+      }
+      return FALSE;
+    }
+}
+
 void emit_headers(FILE *f) {
   struct header *node = headers;
   while (node) {
@@ -1227,14 +1343,32 @@ void emit_userdata_allocators(void) {
   struct userdata * node = parsed_userdata;
   while (node) {
     start_dependency(source, node->dependency);
-    fprintf(source, "int new_%s(lua_State *L) {\n", node->sanatized_name);
-    fprintf(source, "    luaL_checkstack(L, 2, \"Out of stack\");\n"); // ensure we have sufficent stack to push the return
+    // New method used internally
+    fprintf(source, "%s * new_%s(lua_State *L) {\n", node->name, node->sanitized_name);
     fprintf(source, "    void *ud = lua_newuserdata(L, sizeof(%s));\n", node->name);
+    // convince compiler to remove null check on the new, lua_newuserdata can't return null
+    fprintf(source, "    if (!ud) { __builtin_unreachable(); } // elide constructor null check\n");
     fprintf(source, "    new (ud) %s();\n", node->name);
-    fprintf(source, "    luaL_getmetatable(L, \"%s\");\n", node->rename ? node->rename :  node->name);
-    fprintf(source, "    lua_setmetatable(L, -2);\n");
-    fprintf(source, "    return 1;\n");
+    fprintf(source, "    set_userdata_metatable(L, \"%s\");\n", node->rename ? node->rename :  node->name);
+    fprintf(source, "    return (%s *)ud;\n", node->name);
     fprintf(source, "}\n");
+
+    // New method used externally, includes argcheck, overridden by custom creation function if provided
+    if (node->creation == NULL && should_emit_creation(node)) {
+      fprintf(source, "\n");
+      fprintf(source, "int lua_new_%s(lua_State *L) {\n", node->sanitized_name);
+
+      // emit one time warning if augments are parsed
+      fprintf(source, "    static bool warned = false;\n");
+      fprintf(source, "    if (!warned && userdata_zero_arg_check(L)) {\n");
+      fprintf(source, "        warned = true;\n");
+      fprintf(source, "    }\n");
+
+      fprintf(source, "    new_%s(L);\n", node->sanitized_name);
+      fprintf(source, "    return 1;\n");
+      fprintf(source, "}\n");
+    }
+
     end_dependency(source, node->dependency);
     fprintf(source, "\n");
     node = node->next;
@@ -1245,8 +1379,8 @@ void emit_ap_object_allocators(void) {
   struct userdata * node = parsed_ap_objects;
   while (node) {
     start_dependency(source, node->dependency);
-    fprintf(source, "int new_%s(lua_State *L) {\n", node->sanatized_name);
-    fprintf(source, "    return new_ap_object(L, sizeof(%s *), \"%s\");\n", node->name, node->name);
+    fprintf(source, "%s ** new_%s(lua_State *L) {\n", node->name, node->sanitized_name);
+    fprintf(source, "    return (%s **)new_ap_object(L, sizeof(%s *), \"%s\");\n", node->name, node->name, node->name);
     fprintf(source, "}\n");
     end_dependency(source, node->dependency);
     fprintf(source, "\n");
@@ -1258,9 +1392,8 @@ void emit_userdata_checkers(void) {
   struct userdata * node = parsed_userdata;
   while (node) {
     start_dependency(source, node->dependency);
-    fprintf(source, "%s * check_%s(lua_State *L, int arg) {\n", node->name, node->sanatized_name);
-    fprintf(source, "    void *data = luaL_checkudata(L, arg, \"%s\");\n",  node->rename ? node->rename :  node->name);
-    fprintf(source, "    return (%s *)data;\n", node->name);
+    fprintf(source, "%s * check_%s(lua_State *L, int arg) {\n", node->name, node->sanitized_name);
+    fprintf(source, "    return (%s *)luaL_checkudata(L, arg, \"%s\");\n", node->name, node->rename ? node->rename :  node->name);
     fprintf(source, "}\n");
     end_dependency(source, node->dependency);
     fprintf(source, "\n");
@@ -1272,14 +1405,8 @@ void emit_ap_object_checkers(void) {
   struct userdata * node = parsed_ap_objects;
   while (node) {
     start_dependency(source, node->dependency);
-    fprintf(source, "%s ** check_%s(lua_State *L, int arg) {\n", node->name, node->sanatized_name);
-    fprintf(source, "    %s ** data = (%s**)luaL_checkudata(L, arg, \"%s\");\n", node->name, node->name, node->name);
-    fprintf(source, "    %s * ud = *data;\n", node->name);
-    fprintf(source, "    if (ud == NULL) {\n");
-    fprintf(source, "        // This error will never return, so there is no danger of returning a NULL\n");
-    fprintf(source, "        luaL_error(L, \"Internal error, null pointer\");\n");
-    fprintf(source, "    }\n");
-    fprintf(source, "    return data;\n");
+    fprintf(source, "%s ** check_%s(lua_State *L, int arg) {\n", node->name, node->sanitized_name);
+    fprintf(source, "    return (%s **)check_ap_object(L, arg, \"%s\");\n", node->name, node->name);
     fprintf(source, "}\n");
     end_dependency(source, node->dependency);
     fprintf(source, "\n");
@@ -1292,7 +1419,7 @@ void emit_singleton_checkers(void) {
   while (node) {
     if (!(node->flags & UD_FLAG_LITERAL) && (node->methods != NULL)) {
       start_dependency(source, node->dependency);
-      fprintf(source, "%s * check_%s(lua_State *L) {\n", node->name, node->sanatized_name);
+      fprintf(source, "%s * check_%s(lua_State *L) {\n", node->name, node->sanitized_name);
       fprintf(source, "    %s * ud = %s::get_singleton();\n", node->name, node->name);
       fprintf(source, "    if (ud == nullptr) {\n");
       fprintf(source, "        // This error will never return, so there is no danger of returning a nullptr\n");
@@ -1311,8 +1438,11 @@ void emit_userdata_declarations(void) {
   struct userdata * node = parsed_userdata;
   while (node) {
     start_dependency(header, node->dependency);
-    fprintf(header, "int new_%s(lua_State *L);\n", node->sanatized_name);
-    fprintf(header, "%s * check_%s(lua_State *L, int arg);\n", node->name, node->sanatized_name);
+    fprintf(header, "%s * new_%s(lua_State *L);\n", node->name, node->sanitized_name);
+    if (node->creation == NULL && should_emit_creation(node)) {
+      fprintf(header, "int lua_new_%s(lua_State *L);\n", node->sanitized_name);
+    }
+    fprintf(header, "%s * check_%s(lua_State *L, int arg);\n", node->name, node->sanitized_name);
     end_dependency(header, node->dependency);
     node = node->next;
   }
@@ -1322,8 +1452,8 @@ void emit_ap_object_declarations(void) {
   struct userdata * node = parsed_ap_objects;
   while (node) {
     start_dependency(header, node->dependency);
-    fprintf(header, "int new_%s(lua_State *L);\n", node->sanatized_name);
-    fprintf(header, "%s ** check_%s(lua_State *L, int arg);\n", node->name, node->sanatized_name);
+    fprintf(header, "%s ** new_%s(lua_State *L);\n", node->name, node->sanitized_name);
+    fprintf(header, "%s ** check_%s(lua_State *L, int arg);\n", node->name, node->sanitized_name);
     end_dependency(header, node->dependency);
     node = node->next;
   }
@@ -1337,45 +1467,45 @@ void emit_checker(const struct type t, int arg_number, int skipped, const char *
     error(ERROR_INTERNAL, "Can't handle more then %d arguments to a function", NULLABLE_ARG_COUNT_BASE);
   }
 
-  if (t.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERNCE)) {
+  if (t.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE)) {
     arg_number = arg_number + NULLABLE_ARG_COUNT_BASE;
     switch (t.type) {
       case TYPE_BOOLEAN:
-        fprintf(source, "%sbool data_%d;\n", indentation, arg_number);
+        fprintf(source, "%sbool data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_FLOAT:
-        fprintf(source, "%sfloat data_%d;\n", indentation, arg_number);
+        fprintf(source, "%sfloat data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_INT8_T:
-        fprintf(source, "%sint8_t data_%d;\n", indentation, arg_number);
+        fprintf(source, "%sint8_t data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_INT16_T:
-        fprintf(source, "%sint16_t data_%d;\n", indentation, arg_number);
+        fprintf(source, "%sint16_t data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_INT32_T:
-        fprintf(source, "%sint32_t data_%d;\n", indentation, arg_number);
+        fprintf(source, "%sint32_t data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_UINT8_T:
-        fprintf(source, "%suint8_t data_%d;\n", indentation, arg_number);
+        fprintf(source, "%suint8_t data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_UINT16_T:
-        fprintf(source, "%suint16_t data_%d;\n", indentation, arg_number);
+        fprintf(source, "%suint16_t data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_UINT32_T:
-        fprintf(source, "%suint32_t data_%d;\n", indentation, arg_number);
+        fprintf(source, "%suint32_t data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_AP_OBJECT:
       case TYPE_NONE:
       case TYPE_LITERAL:
         return; // nothing to do here, this should potentially be checked outside of this, but it makes an easier implementation to accept it
       case TYPE_STRING:
-        fprintf(source, "%schar * data_%d = {};\n", indentation, arg_number);
+        fprintf(source, "%schar * data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_ENUM:
-        fprintf(source, "%suint32_t data_%d;\n", indentation, arg_number);
+        fprintf(source, "%suint32_t data_%d {};\n", indentation, arg_number);
         break;
       case TYPE_USERDATA:
-        fprintf(source, "%s%s data_%d = {};\n", indentation, t.data.ud.name, arg_number);
+        fprintf(source, "%s%s data_%d {};\n", indentation, t.data.ud.name, arg_number);
         break;
     }
   } else {
@@ -1575,10 +1705,10 @@ void emit_checker(const struct type t, int arg_number, int skipped, const char *
         fprintf(source, "%sconst %s data_%d = static_cast<%s>(raw_data_%d);\n", indentation, t.data.enum_name, arg_number, t.data.enum_name, arg_number);
         break;
       case TYPE_USERDATA:
-        fprintf(source, "%s%s & data_%d = *check_%s(L, %d);\n", indentation, t.data.ud.name, arg_number, t.data.ud.sanatized_name, arg_number);
+        fprintf(source, "%s%s & data_%d = *check_%s(L, %d);\n", indentation, t.data.ud.name, arg_number, t.data.ud.sanitized_name, arg_number);
         break;
       case TYPE_AP_OBJECT:
-        fprintf(source, "%s%s * data_%d = *check_%s(L, %d);\n", indentation, t.data.ud.name, arg_number, t.data.ud.sanatized_name, arg_number);
+        fprintf(source, "%s%s * data_%d = *check_%s(L, %d);\n", indentation, t.data.ud.name, arg_number, t.data.ud.sanitized_name, arg_number);
         break;
       case TYPE_LITERAL:
         // literals are expected to be done directly later
@@ -1626,10 +1756,20 @@ void emit_field(const struct userdata_field *field, const char* object_name, con
     fprintf(source, "    binding_argcheck(L, %d);\n",args);
   }
 
+  int valid_mask = (field->type.valid_mask.name != NULL) && (field->type.valid_mask.value != NULL);
+
   if (field->access_flags & ACCESS_FLAG_READ) {
     if (use_switch) {
       fprintf(source, "        case 1:\n");
     }
+
+    // Check if field is valid
+    if (valid_mask) {
+        fprintf(source, "%sif ((%s%s%s & %s) == 0) {\n", indent, object_name, object_access, field->type.valid_mask.name, field->type.valid_mask.value);
+        fprintf(source, "%s    return 0;\n", indent);
+        fprintf(source, "%s}\n", indent);
+    }
+
     switch (field->type.type) {
       case TYPE_BOOLEAN:
         fprintf(source, "%slua_pushinteger(L, %s%s%s%s);\n", indent, object_name, object_access, field->name, index_string);
@@ -1642,12 +1782,13 @@ void emit_field(const struct userdata_field *field, const char* object_name, con
       case TYPE_INT32_T:
       case TYPE_UINT8_T:
       case TYPE_UINT16_T:
-      case TYPE_ENUM:
         fprintf(source, "%slua_pushinteger(L, %s%s%s%s);\n", indent, object_name, object_access, field->name, index_string);
         break;
+      case TYPE_ENUM:
+        fprintf(source, "%slua_pushinteger(L, static_cast<int32_t>(%s%s%s%s));\n", indent, object_name, object_access, field->name, index_string);
+        break;
       case TYPE_UINT32_T:
-        fprintf(source, "%snew_uint32_t(L);\n", indent);
-        fprintf(source, "%s*static_cast<uint32_t *>(luaL_checkudata(L, -1, \"uint32_t\")) = %s%s%s%s;\n", indent, object_name, object_access, field->name, index_string);
+        fprintf(source, "%s*new_uint32_t(L) = %s%s%s%s;\n", indent, object_name, object_access, field->name, index_string);
         break;
       case TYPE_NONE:
         error(ERROR_INTERNAL, "Can't access a NONE field");
@@ -1659,7 +1800,7 @@ void emit_field(const struct userdata_field *field, const char* object_name, con
         fprintf(source, "%slua_pushstring(L, %s%s%s%s);\n", indent, object_name, object_access, field->name, index_string);
         break;
       case TYPE_USERDATA:
-        error(ERROR_USERDATA, "Userdata does not currently support access to userdata field's");
+          fprintf(source, "%s*new_%s(L) = %s%s%s%s;\n", indent, field->type.data.ud.sanitized_name, object_name, object_access, field->name, index_string);
         break;
       case TYPE_AP_OBJECT: // FIXME: collapse the identical cases here, and use the type string function
         error(ERROR_USERDATA, "AP_Object does not currently support access to userdata field's");
@@ -1673,6 +1814,12 @@ void emit_field(const struct userdata_field *field, const char* object_name, con
       fprintf(source, "        case 2: {\n");
     }
     emit_checker(field->type, write_arg_number, 0, indent);
+
+    // set field valid
+    if (valid_mask) {
+      fprintf(source, "%s%s%s%s |= %s;\n", indent, object_name, object_access, field->type.valid_mask.name, field->type.valid_mask.value);
+    }
+
     fprintf(source, "%s%s%s%s%s = data_%i;\n", indent, object_name, object_access, field->name, index_string, write_arg_number);
     fprintf(source, "%sreturn 0;\n", indent);
     if (use_switch) {
@@ -1682,7 +1829,7 @@ void emit_field(const struct userdata_field *field, const char* object_name, con
 
   if (use_switch) {
     fprintf(source, "        default:\n");
-    fprintf(source, "            return luaL_argerror(L, lua_gettop(L), \"too many arguments\");\n");
+    fprintf(source, "            return field_argerror(L); // too many arguments\n");
     fprintf(source, "    }\n");
   }
 
@@ -1690,9 +1837,11 @@ void emit_field(const struct userdata_field *field, const char* object_name, con
 }
 
 void emit_userdata_field(const struct userdata *data, const struct userdata_field *field) {
-  fprintf(source, "static int %s_%s(lua_State *L) {\n", data->sanatized_name, field->name);
-  fprintf(source, "    %s *ud = check_%s(L, 1);\n", data->name, data->sanatized_name);
+  start_dependency(source, field->dependency);
+  fprintf(source, "static int %s_%s(lua_State *L) {\n", data->sanitized_name, field->name);
+  fprintf(source, "    %s *ud = check_%s(L, 1);\n", data->name, data->sanitized_name);
   emit_field(field, "ud", "->");
+  end_dependency(source, field->dependency);
 }
 
 void emit_userdata_fields() {
@@ -1705,25 +1854,28 @@ void emit_userdata_fields() {
         emit_userdata_field(node, field);
         field = field->next;
       }
+      end_dependency(source, node->dependency);
     }
-    end_dependency(source, node->dependency);
     node = node->next;
   }
 }
 
 void emit_singleton_field(const struct userdata *data, const struct userdata_field *field) {
-  fprintf(source, "static int %s_%s(lua_State *L) {\n", data->sanatized_name, field->name);
+  start_dependency(source, field->dependency);
+
+  fprintf(source, "static int %s_%s(lua_State *L) {\n", data->sanitized_name, field->name);
 
   // emit comments on expected arg/type
   if (!(data->flags & UD_FLAG_LITERAL)) {
       // fetch and check the singleton pointer
-      fprintf(source, "    %s * ud = check_%s(L);\n", data->name, data->sanatized_name);
+      fprintf(source, "    %s * ud = check_%s(L);\n", data->name, data->sanitized_name);
   }
   const char *ud_name = (data->flags & UD_FLAG_LITERAL)?data->name:"ud";
   const char *ud_access = (data->flags & UD_FLAG_REFERENCE)?".":"->";
 
   emit_field(field, ud_name, ud_access);
 
+  end_dependency(source, field->dependency);
 }
 
 void emit_singleton_fields() {
@@ -1742,13 +1894,48 @@ void emit_singleton_fields() {
   }
 }
 
-// emit refences functions for a call, return the number of arduments added
+void emit_ap_object_field(const struct userdata *data, const struct userdata_field *field) {
+  start_dependency(source, field->dependency);
+  fprintf(source, "static int %s_%s(lua_State *L) {\n", data->sanitized_name, field->name);
+  fprintf(source, "    %s *ud = *check_%s(L, 1);\n", data->name, data->sanitized_name);
+  emit_field(field, "ud", "->");
+  end_dependency(source, field->dependency);
+}
+
+void emit_ap_object_fields() {
+  struct userdata * node = parsed_ap_objects;
+  while(node) {
+    struct userdata_field *field = node->fields;
+    if (field) {
+      start_dependency(source, node->dependency);
+      while(field) {
+        emit_ap_object_field(node, field);
+        field = field->next;
+      }
+      end_dependency(source, node->dependency);
+    }
+    node = node->next;
+  }
+}
+
+// emit references functions for a call, return the number of arguments added
 int emit_references(const struct argument *arg, const char * tab) {
   int arg_index = NULLABLE_ARG_COUNT_BASE + 2;
   int return_count = 0;
-  while (arg != NULL) {
-    if (arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERNCE)) {
+  // count arguments to return so we know if we need to check the stack
+  const struct argument *count_arg = arg;
+  while (count_arg != NULL) {
+    if (count_arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE)) {
       return_count++;
+    }
+    count_arg = count_arg->next;
+  }
+  // add one to have a spare stack slot for userdata creation funcs
+  fprintf(source, "#if %d > LUA_MINSTACK\n", return_count+1);
+  fprintf(source, "%sluaL_checkstack(L, %d, nullptr);\n", tab, return_count+1);
+  fprintf(source, "#endif\n\n");
+  while (arg != NULL) {
+    if (arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE)) {
       switch (arg->type.type) {
         case TYPE_BOOLEAN:
           fprintf(source, "%slua_pushboolean(L, data_%d);\n", tab, arg_index);
@@ -1765,19 +1952,16 @@ int emit_references(const struct argument *arg, const char * tab) {
           fprintf(source, "%slua_pushinteger(L, data_%d);\n", tab, arg_index);
           break;
         case TYPE_UINT32_T:
-          fprintf(source, "%snew_uint32_t(L);\n", tab);
-          fprintf(source, "%s*static_cast<uint32_t *>(luaL_checkudata(L, -1, \"uint32_t\")) = data_%d;\n", tab, arg_index);
+          fprintf(source, "%s*new_uint32_t(L) = data_%d;\n", tab, arg_index);
           break;
         case TYPE_STRING:
           fprintf(source, "%slua_pushstring(L, data_%d);\n", tab, arg_index);
           break;
         case TYPE_USERDATA:
-          // userdatas must allocate a new container to return
-          fprintf(source, "%snew_%s(L);\n", tab, arg->type.data.ud.sanatized_name);
-          fprintf(source, "%s*check_%s(L, -1) = data_%d;\n", tab, arg->type.data.ud.sanatized_name, arg_index);
+          fprintf(source, "%s*new_%s(L) = data_%d;\n", tab, arg->type.data.ud.sanitized_name, arg_index);
           break;
         case TYPE_NONE:
-          error(ERROR_INTERNAL, "Attempted to emit a nullable or reference  argument of type none");
+          error(ERROR_INTERNAL, "Attempted to emit a nullable or reference argument of type none");
           break;
         case TYPE_LITERAL:
           error(ERROR_INTERNAL, "Attempted to make a nullable or reference literal");
@@ -1797,16 +1981,13 @@ void emit_userdata_method(const struct userdata *data, const struct method *meth
   int arg_count = 1;
 
   start_dependency(source, data->dependency);
+  start_dependency(source, method->dependency);
+
 
   // bind ud early if it's a singleton, so that we can use it in the range checks
-  fprintf(source, "static int %s_%s(lua_State *L) {\n", data->sanatized_name, method->sanatized_name);
+  fprintf(source, "static int %s_%s(lua_State *L) {\n", data->sanitized_name, method->sanitized_name);
   // emit comments on expected arg/type
   struct argument *arg = method->arguments;
-
-  if ((data->ud_type == UD_SINGLETON) && !(data->flags & UD_FLAG_LITERAL)) {
-      // fetch and check the singleton pointer
-      fprintf(source, "    %s * ud = check_%s(L);\n", data->name, data->sanatized_name);
-  }
 
   // emit warning if configured
   if (method->deprecate != NULL) {
@@ -1817,11 +1998,10 @@ void emit_userdata_method(const struct userdata *data, const struct method *meth
     fprintf(source, "    }\n\n");
   }
 
-
   // sanity check number of args called with
   arg_count = 1;
   while (arg != NULL) {
-    if (!(arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERNCE)) && !(arg->type.type == TYPE_LITERAL)) {
+    if (!(arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE)) && !(arg->type.type == TYPE_LITERAL)) {
       arg_count++;
     }
     arg = arg->next;
@@ -1831,15 +2011,19 @@ void emit_userdata_method(const struct userdata *data, const struct method *meth
   switch (data->ud_type) {
     case UD_USERDATA:
       // extract the userdata
-      fprintf(source, "    %s * ud = check_%s(L, 1);\n", data->name, data->sanatized_name);
+      fprintf(source, "    %s * ud = check_%s(L, 1);\n", data->name, data->sanitized_name);
       break;
     case UD_SINGLETON:
+      if (!(data->flags & UD_FLAG_LITERAL)) {
+        // fetch and check the singleton pointer
+        fprintf(source, "    %s * ud = check_%s(L);\n", data->name, data->sanitized_name);
+      }
+      break;
     case UD_GLOBAL:
-      // this was bound early
       break;
     case UD_AP_OBJECT:
       // extract the userdata, it was a pointer, so we need to grab it
-      fprintf(source, "    %s * ud = *check_%s(L, 1);\n", data->name, data->sanatized_name);
+      fprintf(source, "    %s * ud = *check_%s(L, 1);\n", data->name, data->sanitized_name);
       break;
   }
 
@@ -1854,7 +2038,7 @@ void emit_userdata_method(const struct userdata *data, const struct method *meth
       arg_count++;
     }
     if (//arg->type.type == TYPE_LITERAL ||
-        arg->type.flags & (TYPE_FLAGS_NULLABLE| TYPE_FLAGS_REFERNCE)) {
+        arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE)) {
       skipped++;
     }
     arg = arg->next;
@@ -1868,7 +2052,9 @@ void emit_userdata_method(const struct userdata *data, const struct method *meth
   } else if (data->flags & UD_FLAG_SEMAPHORE_POINTER) {
     fprintf(source, "    %s%sget_semaphore()->take_blocking();\n", ud_name, ud_access);
   } else if (data->flags & UD_FLAG_SCHEDULER_SEMAPHORE) {
+    fprintf(source, "#if AP_SCHEDULER_ENABLED\n");
     fprintf(source, "    AP::scheduler().get_semaphore().take_blocking();\n");
+    fprintf(source, "#endif\n");
   }
 
   int static_cast = TRUE;
@@ -1972,7 +2158,7 @@ void emit_userdata_method(const struct userdata *data, const struct method *meth
       case TYPE_ENUM:
       case TYPE_USERDATA:
       case TYPE_AP_OBJECT:
-        fprintf(source, "            %sdata_%d", (arg->type.access == ACCESS_REFERENCE)?"&":"", arg_count + ((arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERNCE)) ? NULLABLE_ARG_COUNT_BASE : 0));
+        fprintf(source, "            %sdata_%d", (arg->type.access == ACCESS_REFERENCE)?"&":"", arg_count + ((arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE)) ? NULLABLE_ARG_COUNT_BASE : 0));
         break;
       case TYPE_LITERAL:
         fprintf(source, "            %s", arg->type.data.literal);
@@ -2000,12 +2186,14 @@ void emit_userdata_method(const struct userdata *data, const struct method *meth
   } else if (data->flags & UD_FLAG_SEMAPHORE_POINTER) {
     fprintf(source, "    %s%sget_semaphore()->give();\n", ud_name, ud_access);
   } else if (data->flags & UD_FLAG_SCHEDULER_SEMAPHORE) {
+    fprintf(source, "#if AP_SCHEDULER_ENABLED\n");
     fprintf(source, "    AP::scheduler().get_semaphore().give();\n");
+    fprintf(source, "#endif\n");
   }
 
-  // we need to emit out refernce arguments, iterate the args again, creating and copying objects, while keeping a new count
+  // we need to emit out reference arguments, iterate the args again, creating and copying objects, while keeping a new count
   int return_count = 1; 
-  if (method->flags & TYPE_FLAGS_REFERNCE) {
+  if (method->flags & TYPE_FLAGS_REFERENCE) {
     arg = method->arguments;
     // number of arguments to return
     return_count += emit_references(arg,"    ");
@@ -2037,23 +2225,19 @@ void emit_userdata_method(const struct userdata *data, const struct method *meth
       fprintf(source, "    lua_pushinteger(L, data);\n");
       break;
     case TYPE_UINT32_T:
-      fprintf(source, "        new_uint32_t(L);\n");
-      fprintf(source, "        *static_cast<uint32_t *>(luaL_checkudata(L, -1, \"uint32_t\")) = data;\n");
+      fprintf(source, "        *new_uint32_t(L) = data;\n");
       break;
     case TYPE_STRING:
       fprintf(source, "    lua_pushstring(L, data);\n");
       break;
     case TYPE_USERDATA:
-      // userdatas must allocate a new container to return
-      fprintf(source, "    new_%s(L);\n", method->return_type.data.ud.sanatized_name);
-      fprintf(source, "    *check_%s(L, -1) = data;\n", method->return_type.data.ud.sanatized_name);
+      fprintf(source, "    *new_%s(L) = data;\n", method->return_type.data.ud.sanitized_name);
       break;
     case TYPE_AP_OBJECT:
       fprintf(source, "    if (data == NULL) {\n");
       fprintf(source, "        return 0;\n");
       fprintf(source, "    }\n");
-      fprintf(source, "    new_%s(L);\n", method->return_type.data.ud.sanatized_name);
-      fprintf(source, "    *(%s**)luaL_checkudata(L, -1, \"%s\") = data;\n", method->return_type.data.ud.name, method->return_type.data.ud.name);
+      fprintf(source, "    *new_%s(L) = data;\n", method->return_type.data.ud.sanitized_name);
       break;
     case TYPE_NONE:
     case TYPE_LITERAL:
@@ -2067,6 +2251,7 @@ void emit_userdata_method(const struct userdata *data, const struct method *meth
   }
 
   fprintf(source, "}\n");
+  end_dependency(source, method->dependency);
   end_dependency(source, data->dependency);
   fprintf(source, "\n");
 
@@ -2080,10 +2265,28 @@ const char * get_name_for_operation(enum operator_type op) {
       return "__sub";
     case OP_MUL:
       return "__mul";
-      break;
     case OP_DIV:
       return "__div";
-      break;
+    case OP_MOD:
+      return "__mod";
+    case OP_BAND:
+      return "__band";
+    case OP_BOR:
+      return "__bor";
+    case OP_BXOR:
+      return "__bxor";
+    case OP_SHL:
+      return "__shl";
+    case OP_SHR:
+      return "__shr";
+    case OP_EQ:
+      return "__eq";
+    case OP_LT:
+      return "__lt";
+    case OP_LE:
+      return "__le";
+    case OP_BNOT:
+      return "__bnot";
     case OP_MANUAL:
     case OP_LAST:
       return NULL;
@@ -2091,50 +2294,152 @@ const char * get_name_for_operation(enum operator_type op) {
   return NULL;
 }
 
+const char * get_sym_for_operation(enum operator_type op) {
+  switch (op) {
+    case OP_ADD:
+      return "+";
+    case OP_SUB:
+      return "-";
+    case OP_MUL:
+      return "*";
+    case OP_DIV:
+      return "/";
+    case OP_MOD:
+      return "%";
+    case OP_BAND:
+      return "&";
+    case OP_BOR:
+      return "|";
+    case OP_BXOR:
+      return "^";
+    case OP_SHL:
+      return "<<";
+    case OP_SHR:
+      return ">>";
+    case OP_EQ:
+      return "==";
+    case OP_LT:
+      return "<";
+    case OP_LE:
+      return "<=";
+    case OP_BNOT:
+      return "~";
+    case OP_MANUAL:
+    case OP_LAST:
+      return NULL;
+  }
+  return NULL;
+}
+
+int operation_is_bool(enum operator_type op) {
+  switch (op) {
+    case OP_ADD:
+    case OP_SUB:
+    case OP_MUL:
+    case OP_DIV:
+    case OP_MOD:
+    case OP_BAND:
+    case OP_BOR:
+    case OP_BXOR:
+    case OP_SHL:
+    case OP_SHR:
+    case OP_BNOT:
+    case OP_MANUAL:
+    case OP_LAST:
+      return FALSE;
+
+    case OP_EQ:
+    case OP_LT:
+    case OP_LE:
+      return TRUE;
+  }
+  return FALSE;
+}
+
+int operation_is_unary(enum operator_type op) {
+  switch (op) {
+    case OP_ADD:
+    case OP_SUB:
+    case OP_MUL:
+    case OP_DIV:
+    case OP_MOD:
+    case OP_BAND:
+    case OP_BOR:
+    case OP_BXOR:
+    case OP_SHL:
+    case OP_SHR:
+    case OP_EQ:
+    case OP_LT:
+    case OP_LE:
+    case OP_MANUAL:
+    case OP_LAST:
+      return FALSE;
+
+    case OP_BNOT:
+      return TRUE;
+  }
+  return FALSE;
+}
+
 void emit_operators(struct userdata *data) {
   trace(TRACE_USERDATA, "Emitting operators for %s", data->name);
 
   assert(data->ud_type == UD_USERDATA);
 
+  start_dependency(source, data->dependency);
+
   for (uint32_t i = 1; i < OP_LAST; i = (i << 1)) {
-    const char * op_name = get_name_for_operation((data->operations) & i);
+    const enum operator_type type = (data->operations) & i;
+
+    const char * op_name = get_name_for_operation(type);
     if (op_name == NULL) {
       continue;
     }
 
-    char op_sym;
-    switch ((data->operations) & i) {
-      case OP_ADD:
-        op_sym = '+';
-        break;
-      case OP_SUB:
-        op_sym = '-';
-        break;
-      case OP_MUL:
-        op_sym = '*';
-        break;
-      case OP_DIV:
-        op_sym = '/';
-        break;
-      case OP_MANUAL:
-      case OP_LAST:
-        return;
+    const char * op_sym = get_sym_for_operation(type);
+    if (op_sym == NULL) {
+      error(ERROR_USERDATA, "No symbol for %s operation %u", data->name, type);
     }
 
-    fprintf(source, "static int %s_%s(lua_State *L) {\n", data->sanatized_name, op_name);
+    // The generated check functions return pointers, the manual getters return a value directly
+    const int have_getter = data->operator_getter != NULL;
+    const char * access = have_getter ? "" : "*";
+    const char * getter_prefix = have_getter ? "" : "check_";
+    const char * getter = have_getter ? data->operator_getter : data->sanitized_name;
+
+    fprintf(source, "static int %s_%s(lua_State *L) {\n", data->sanitized_name, op_name);
     // check number of arguments
     fprintf(source, "    binding_argcheck(L, 2);\n");
     // check the pointers
-    fprintf(source, "    %s *ud = check_%s(L, 1);\n", data->name, data->sanatized_name);
-    fprintf(source, "    %s *ud2 = check_%s(L, 2);\n", data->name, data->sanatized_name);
-    // create a container for the result
-    fprintf(source, "    new_%s(L);\n", data->sanatized_name);
-    fprintf(source, "    *check_%s(L, -1) = *ud %c *ud2;\n", data->sanatized_name, op_sym);
+    fprintf(source, "    %s %sud = %s%s(L, 1);\n", data->name, access, getter_prefix, getter);
+
+    if (!operation_is_unary(type)) {
+      // Need two values
+      fprintf(source, "    %s %sud2 = %s%s(L, 2);\n", data->name, access, getter_prefix, getter);
+
+      if (operation_is_bool(type)) {
+        // Return bool
+        fprintf(source, "    lua_pushboolean(L, (%sud) %s (%sud2));\n", access, op_sym, access);
+
+      } else {
+        // Return same type
+        // create a container for the result
+        fprintf(source, "    *new_%s(L) = (%sud) %s (%sud2);\n", data->sanitized_name, access, op_sym, access);
+      }
+
+    } else {
+      // Only a single value, lua pushes the same value onto the stack twice, so we still check for 2 arguments
+      fprintf(source, "    *new_%s(L) = %s (%sud);\n", data->sanitized_name, op_sym, access);
+
+    }
+
     // return the first pointer
     fprintf(source, "    return 1;\n");
     fprintf(source, "}\n\n");
 
   }
+
+  end_dependency(source, data->dependency);
 }
 
 void emit_methods(struct userdata *node) {
@@ -2155,7 +2460,7 @@ void emit_methods(struct userdata *node) {
 }
 
 void emit_enum(struct userdata * data) {
-    fprintf(source, "struct userdata_enum %s_enums[] = {\n", data->sanatized_name);
+    fprintf(source, "const struct userdata_enum %s_enums[] = {\n", data->sanitized_name);
     struct userdata_enum *ud_enum = data->enums;
     while (ud_enum != NULL) {
       fprintf(source, "    {\"%s\", %s::%s},\n", ud_enum->name, data->name, ud_enum->name);
@@ -2170,40 +2475,46 @@ void emit_index(struct userdata *head) {
   while(node) {
     start_dependency(source, node->dependency);
 
-    fprintf(source, "const luaL_Reg %s_meta[] = {\n", node->sanatized_name);
+    fprintf(source, "const luaL_Reg %s_meta[] = {\n", node->sanitized_name);
 
     struct method *method = node->methods;
     while (method) {
-      fprintf(source, "    {\"%s\", %s_%s},\n", method->rename ? method->rename :  method->name, node->sanatized_name, method->name);
+      start_dependency(source, method->dependency);
+      fprintf(source, "    {\"%s\", %s_%s},\n", method->rename ? method->rename :  method->name, node->sanitized_name, method->name);
+      end_dependency(source, method->dependency);
       method = method->next;
     }
 
     struct userdata_field *field = node->fields;
     while(field) {
-      fprintf(source, "    {\"%s\", %s_%s},\n", field->rename ? field->rename : field->name, node->sanatized_name, field->name);
+      start_dependency(source, field->dependency);
+      fprintf(source, "    {\"%s\", %s_%s},\n", field->rename ? field->rename : field->name, node->sanitized_name, field->name);
+      end_dependency(source, field->dependency);
       field = field->next;
     }
 
     struct method_alias *alias = node->method_aliases;
     while(alias) {
+      start_dependency(source, alias->dependency);
       if (alias->type == ALIAS_TYPE_MANUAL) {
         fprintf(source, "    {\"%s\", %s},\n", alias->alias, alias->name);
       } else if (alias->type == ALIAS_TYPE_NONE) {
-        fprintf(source, "    {\"%s\", %s_%s},\n", alias->alias, node->sanatized_name, alias->name);
+        fprintf(source, "    {\"%s\", %s_%s},\n", alias->alias, node->sanitized_name, alias->name);
       }
+      end_dependency(source, alias->dependency);
       alias = alias->next;
     }
 
     fprintf(source, "};\n\n");
 
     if (node->operations) {
-      fprintf(source, "const luaL_Reg %s_operators[] = {\n", node->sanatized_name);
+      fprintf(source, "const luaL_Reg %s_operators[] = {\n", node->sanitized_name);
       for (uint32_t i = 1; i < OP_LAST; i = (i << 1)) {
         const char * op_name = get_name_for_operation((node->operations) & i);
         if (op_name == NULL) {
           continue;
         }
-        fprintf(source, "    {\"%s\", %s_%s},\n", op_name, node->sanatized_name, op_name);
+        fprintf(source, "    {\"%s\", %s_%s},\n", op_name, node->sanitized_name, op_name);
       }
       struct method_alias *alias = node->method_aliases;
       while(alias) {
@@ -2220,16 +2531,12 @@ void emit_index(struct userdata *head) {
       emit_enum(node);
     }
 
-    fprintf(source, "static int %s_index(lua_State *L) {\n", node->sanatized_name);
-    fprintf(source, "    const char * name = luaL_checkstring(L, 2);\n");
-    fprintf(source, "    if (load_function(L,%s_meta,ARRAY_SIZE(%s_meta),name)",node->sanatized_name,node->sanatized_name);
+    fprintf(source, "static int %s_index(lua_State *L) {\n", node->sanitized_name);
+    fprintf(source, "    return load_function(L,%s_meta,ARRAY_SIZE(%s_meta))",node->sanitized_name,node->sanitized_name);
     if (node->enums != NULL) {
-      fprintf(source, " || load_enum(L,%s_enums,ARRAY_SIZE(%s_enums),name)",node->sanatized_name,node->sanatized_name);
+      fprintf(source, " || load_enum(L,%s_enums,ARRAY_SIZE(%s_enums))",node->sanitized_name,node->sanitized_name);
     }
-    fprintf(source, ") {\n");
-    fprintf(source, "        return 1;\n");
-    fprintf(source, "    }\n");
-    fprintf(source, "    return 0;\n");
+    fprintf(source, ";\n");
     fprintf(source, "}\n");
     end_dependency(source, node->dependency);
     fprintf(source, "\n");
@@ -2241,7 +2548,7 @@ void emit_type_index(struct userdata * data, char * meta_name) {
   fprintf(source, "const struct luaL_Reg %s_fun[] = {\n", meta_name);
   while (data) {
     start_dependency(source, data->dependency);
-    fprintf(source, "    {\"%s\", %s_index},\n", data->rename ? data->rename : data->name, data->sanatized_name);
+    fprintf(source, "    {\"%s\", %s_index},\n", data->rename ? data->rename : data->name, data->sanitized_name);
     end_dependency(source, data->dependency);
     data = data->next;
   }
@@ -2253,9 +2560,9 @@ void emit_type_index_with_operators(struct userdata * data, char * meta_name) {
   while (data) {
     start_dependency(source, data->dependency);
     if (data->operations == 0) {
-      fprintf(source, "    {\"%s\", %s_index, nullptr},\n", data->rename ? data->rename : data->name, data->sanatized_name);
+      fprintf(source, "    {\"%s\", %s_index, nullptr},\n", data->rename ? data->rename : data->name, data->sanitized_name);
     } else {
-      fprintf(source, "    {\"%s\", %s_index, %s_operators},\n", data->rename ? data->rename : data->name, data->sanatized_name, data->sanatized_name);
+      fprintf(source, "    {\"%s\", %s_index, %s_operators},\n", data->rename ? data->rename : data->name, data->sanitized_name, data->sanitized_name);
     }
     end_dependency(source, data->dependency);
     data = data->next;
@@ -2264,87 +2571,28 @@ void emit_type_index_with_operators(struct userdata * data, char * meta_name) {
 }
 
 void emit_loaders(void) {
-
   emit_type_index_with_operators(parsed_userdata, "userdata");
   emit_type_index(parsed_singletons, "singleton");
   emit_type_index(parsed_ap_objects, "ap_object");
-
-  fprintf(source, "void load_generated_bindings(lua_State *L) {\n");
-  fprintf(source, "    luaL_checkstack(L, 5, \"Out of stack\");\n"); // this is more stack space then we need, but should never fail
-  fprintf(source, "    // userdata metatables\n");
-  fprintf(source, "    for (uint32_t i = 0; i < ARRAY_SIZE(userdata_fun); i++) {\n");
-  fprintf(source, "        luaL_newmetatable(L, userdata_fun[i].name);\n");
-  fprintf(source, "        lua_pushcclosure(L, userdata_fun[i].func, 0);\n");
-  fprintf(source, "        lua_setfield(L, -2, \"__index\");\n");
-
-  fprintf(source, "        if (userdata_fun[i].operators != nullptr) {\n");
-  fprintf(source, "            luaL_setfuncs(L, userdata_fun[i].operators, 0);\n");
-  fprintf(source, "        }\n");
-
-  fprintf(source, "        lua_pushstring(L, \"__call\");\n");
-  fprintf(source, "        lua_pushvalue(L, -2);\n");
-  fprintf(source, "        lua_settable(L, -3);\n");
-
-  fprintf(source, "        lua_pop(L, 1);\n");
-  fprintf(source, "        lua_newuserdata(L, 0);\n");
-  fprintf(source, "        luaL_getmetatable(L, userdata_fun[i].name);\n");
-  fprintf(source, "        lua_setmetatable(L, -2);\n");
-  fprintf(source, "        lua_setglobal(L, userdata_fun[i].name);\n");
-  fprintf(source, "    }\n");
-  fprintf(source, "\n");
-
-  fprintf(source, "    // ap object metatables\n");
-  fprintf(source, "    for (uint32_t i = 0; i < ARRAY_SIZE(ap_object_fun); i++) {\n");
-  fprintf(source, "        luaL_newmetatable(L, ap_object_fun[i].name);\n");
-  fprintf(source, "        lua_pushcclosure(L, ap_object_fun[i].func, 0);\n");
-  fprintf(source, "        lua_setfield(L, -2, \"__index\");\n");
-  fprintf(source, "        lua_pushstring(L, \"__call\");\n");
-  fprintf(source, "        lua_pushvalue(L, -2);\n");
-  fprintf(source, "        lua_settable(L, -3);\n");
-
-  fprintf(source, "        lua_pop(L, 1);\n");
-  fprintf(source, "        lua_newuserdata(L, 0);\n");
-  fprintf(source, "        luaL_getmetatable(L, ap_object_fun[i].name);\n");
-  fprintf(source, "        lua_setmetatable(L, -2);\n");
-  fprintf(source, "        lua_setglobal(L, ap_object_fun[i].name);\n");
-  fprintf(source, "    }\n");
-  fprintf(source, "\n");
-
-  fprintf(source, "    // singleton metatables\n");
-  fprintf(source, "    for (uint32_t i = 0; i < ARRAY_SIZE(singleton_fun); i++) {\n");
-  fprintf(source, "        luaL_newmetatable(L, singleton_fun[i].name);\n");
-  fprintf(source, "        lua_pushcclosure(L, singleton_fun[i].func, 0);\n");
-  fprintf(source, "        lua_setfield(L, -2, \"__index\");\n");
-  fprintf(source, "        lua_pushstring(L, \"__call\");\n");
-  fprintf(source, "        lua_pushvalue(L, -2);\n");
-  fprintf(source, "        lua_settable(L, -3);\n");
-
-  fprintf(source, "        lua_pop(L, 1);\n");
-  fprintf(source, "        lua_newuserdata(L, 0);\n");
-  fprintf(source, "        luaL_getmetatable(L, singleton_fun[i].name);\n");
-  fprintf(source, "        lua_setmetatable(L, -2);\n");
-  fprintf(source, "        lua_setglobal(L, singleton_fun[i].name);\n");
-  fprintf(source, "    }\n");
-
-  fprintf(source, "\n");
-  fprintf(source, "}\n\n");
 }
 
-void emit_sandbox(void) {
+void emit_userdata_new_funcs(void) {
   struct userdata *data = parsed_userdata;
   fprintf(source, "const struct userdata {\n");
   fprintf(source, "    const char *name;\n");
   fprintf(source, "    const lua_CFunction fun;\n");
   fprintf(source, "} new_userdata[] = {\n");
   while (data) {
-    start_dependency(source, data->dependency);
-    if (data->creation) {
-      // expose custom creation function to user (not used internally)
-      fprintf(source, "    {\"%s\", %s},\n", data->rename ? data->rename :  data->name, data->creation);
-    } else {
-      fprintf(source, "    {\"%s\", new_%s},\n", data->rename ? data->rename :  data->name, data->sanatized_name);
+    if (should_emit_creation(data)) {
+      start_dependency(source, data->dependency);
+      if (data->creation) {
+        // expose custom creation function to user (not used internally)
+        fprintf(source, "    {\"%s\", %s},\n", data->rename ? data->rename :  data->name, data->creation);
+      } else {
+        fprintf(source, "    {\"%s\", lua_new_%s},\n", data->rename ? data->rename :  data->name, data->sanitized_name);
+      }
+      end_dependency(source, data->dependency);
     }
-    end_dependency(source, data->dependency);
     data = data->next;
   }
   if (parsed_globals) {
@@ -2353,95 +2601,13 @@ void emit_sandbox(void) {
       if (manual_aliases->type != ALIAS_TYPE_MANUAL) {
         error(ERROR_GLOBALS, "Globals only support manual methods");
       }
+      start_dependency(source, manual_aliases->dependency);
       fprintf(source, "    {\"%s\", %s},\n", manual_aliases->alias, manual_aliases->name);
+      end_dependency(source, manual_aliases->dependency);
       manual_aliases = manual_aliases->next;
     }
   }
   fprintf(source, "};\n\n");
-
-  fprintf(source, "void load_generated_sandbox(lua_State *L) {\n");
-  // load the singletons
-  fprintf(source, "    for (uint32_t i = 0; i < ARRAY_SIZE(singleton_fun); i++) {\n");
-  fprintf(source, "        lua_pushstring(L, singleton_fun[i].name);\n");
-  fprintf(source, "        lua_getglobal(L, singleton_fun[i].name);\n");
-  fprintf(source, "        lua_settable(L, -3);\n");
-  fprintf(source, "    }\n");
-
-  // load the userdata allactors and globals
-  fprintf(source, "    for (uint32_t i = 0; i < ARRAY_SIZE(new_userdata); i++) {\n");
-  fprintf(source, "        lua_pushstring(L, new_userdata[i].name);\n");
-  fprintf(source, "        lua_pushcfunction(L, new_userdata[i].fun);\n");
-  fprintf(source, "        lua_settable(L, -3);\n");
-  fprintf(source, "    }\n");
-
-  fprintf(source, "\n");
-  fprintf(source, "}\n");
-}
-
-void emit_argcheck_helper(void) {
-  // tagging this with NOINLINE can save a large amount of flash
-  // but until we need it we will allow the compilier to choose to inline this for us
-  fprintf(source, "int binding_argcheck(lua_State *L, int expected_arg_count) {\n");
-  fprintf(source, "    const int args = lua_gettop(L);\n");
-  fprintf(source, "    if (args > expected_arg_count) {\n");
-  fprintf(source, "        return luaL_argerror(L, args, \"too many arguments\");\n");
-  fprintf(source, "    } else if (args < expected_arg_count) {\n");
-  fprintf(source, "        return luaL_argerror(L, args, \"too few arguments\");\n");
-  fprintf(source, "    }\n");
-  fprintf(source, "    return 0;\n");
-  fprintf(source, "}\n\n");
-
-  fprintf(source, "lua_Integer get_integer(lua_State *L, int arg_num, lua_Integer min_val, lua_Integer max_val) {\n");
-  fprintf(source, "    const lua_Integer lua_int = luaL_checkinteger(L, arg_num);\n");
-  fprintf(source, "    luaL_argcheck(L, (lua_int >= min_val) && (lua_int <= max_val), arg_num, \"out of range\");\n");
-  fprintf(source, "    return lua_int;\n");
-  fprintf(source, "}\n\n");
-
-  fprintf(source, "// helpers for full range types\n");
-  fprintf(source, "int8_t get_int8_t(lua_State *L, int arg_num) {\n");
-  fprintf(source, "    return static_cast<int8_t>(get_integer(L, arg_num, INT8_MIN, INT8_MAX));\n");
-  fprintf(source, "}\n\n");
-
-  fprintf(source, "int16_t get_int16_t(lua_State *L, int arg_num) {\n");
-  fprintf(source, "    return static_cast<int16_t>(get_integer(L, arg_num, INT16_MIN, INT16_MAX));\n");
-  fprintf(source, "}\n\n");
-
-  fprintf(source, "uint8_t get_uint8_t(lua_State *L, int arg_num) {\n");
-  fprintf(source, "    return static_cast<uint8_t>(get_integer(L, arg_num, 0, UINT8_MAX));\n");
-  fprintf(source, "}\n\n");
-
-  fprintf(source, "uint16_t get_uint16_t(lua_State *L, int arg_num) {\n");
-  fprintf(source, "    return static_cast<uint16_t>(get_integer(L, arg_num, 0, UINT16_MAX));\n");
-  fprintf(source, "}\n\n");
-
-  fprintf(source, "float get_number(lua_State *L, int arg_num, float min_val, float max_val) {\n");
-  fprintf(source, "    const float lua_num = luaL_checknumber(L, arg_num);\n");
-  fprintf(source, "    luaL_argcheck(L, (lua_num >= min_val) && (lua_num <= max_val), arg_num, \"out of range\");\n");
-  fprintf(source, "    return lua_num;\n");
-  fprintf(source, "}\n\n");
-
-  fprintf(source, "uint32_t get_uint32(lua_State *L, int arg_num, uint32_t min_val, uint32_t max_val) {\n");
-  fprintf(source, "    const uint32_t lua_unint32 = coerce_to_uint32_t(L, arg_num);\n");
-  fprintf(source, "    luaL_argcheck(L, (lua_unint32 >= min_val) && (lua_unint32 <= max_val), arg_num, \"out of range\");\n");
-  fprintf(source, "    return lua_unint32;\n");
-  fprintf(source, "}\n\n");
-
-  fprintf(source, "int new_ap_object(lua_State *L, size_t size, const char * name) {\n");
-  fprintf(source, "    luaL_checkstack(L, 2, \"Out of stack\");\n");
-  fprintf(source, "    lua_newuserdata(L, size);\n");
-  fprintf(source, "    luaL_getmetatable(L, name);\n");
-  fprintf(source, "    lua_setmetatable(L, -2);\n");
-  fprintf(source, "    return 1;\n");
-  fprintf(source, "}\n\n");
-
-}
-
-void emit_not_supported_helper(void) {
-  fprintf(source, "static int not_supported_error(lua_State *L, int arg, const char* name) {\n");
-  fprintf(source, "    char error_msg[50];\n");
-  fprintf(source, "    snprintf(error_msg, sizeof(error_msg), \"%%s not supported on this firmware\", name);\n");
-  fprintf(source, "    return luaL_argerror(L, arg, error_msg);\n");
-  fprintf(source, "}\n\n");
 }
 
 void emit_docs_type(struct type type, const char *prefix, const char *suffix) {
@@ -2471,25 +2637,41 @@ void emit_docs_type(struct type type, const char *prefix, const char *suffix) {
       struct userdata *data = parsed_userdata;
       int found = 0;
       while (data) {
-        if (strcmp(type.data.ud.sanatized_name, data->sanatized_name) == 0) {
+        if (strcmp(type.data.ud.sanitized_name, data->sanitized_name) == 0) {
           found = 1;
           break;
         }
         data = data->next;
       }
       if (found == 0) {
-        error(ERROR_GENERAL, "Could not find userdata %s", type.data.ud.sanatized_name);
+        error(ERROR_GENERAL, "Could not find userdata %s", type.data.ud.sanitized_name);
       }
-      fprintf(docs, "%s %s_ud%s", prefix, data->rename ? data->rename : data->sanatized_name, suffix);
+      fprintf(docs, "%s %s_ud%s", prefix, data->rename ? data->rename : data->sanitized_name, suffix);
       break;
     }
     case TYPE_AP_OBJECT:
-      fprintf(docs, "%s %s_ud%s", prefix, type.data.ud.sanatized_name, suffix);
+      fprintf(docs, "%s %s_ud%s", prefix, type.data.ud.sanitized_name, suffix);
       break;
     case TYPE_NONE:
     case TYPE_LITERAL:
       break;
   }
+}
+
+void emit_docs_param_type(struct type type, const char *prefix, const char *suffix) {
+  if (type.type == TYPE_UINT32_T) {
+    // we will try and convert int and numbers to uint32
+    fprintf(docs, "%s uint32_t_ud|integer|number%s", prefix, suffix);
+    return;
+  }
+
+  emit_docs_type(type, prefix, suffix);
+}
+
+void emit_docs_return_type(struct type type, int nullable) {
+  // AP_Objects can be nil
+  nullable |= (type.type == TYPE_AP_OBJECT);
+  emit_docs_type(type, "---@return", (nullable == 0) ? "\n" : "|nil\n");
 }
 
 void emit_docs_method(const char *name, const char *method_name, struct method *method) {
@@ -2504,10 +2686,10 @@ void emit_docs_method(const char *name, const char *method_name, struct method *
   int count = 1;
   // input arguments
   while (arg != NULL) {
-    if ((arg->type.type != TYPE_LITERAL) && (arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERNCE)) == 0) {
+    if ((arg->type.type != TYPE_LITERAL) && (arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE)) == 0) {
       char *param_name = (char *)allocate(20);
       sprintf(param_name, "---@param param%i", count);
-      emit_docs_type(arg->type, param_name, "\n");
+      emit_docs_param_type(arg->type, param_name, "\n");
       free(param_name);
       count++;
     }
@@ -2516,18 +2698,14 @@ void emit_docs_method(const char *name, const char *method_name, struct method *
 
   // return type
   if ((method->flags & TYPE_FLAGS_NULLABLE) == 0) {
-    emit_docs_type(method->return_type, "---@return", "\n");
+    emit_docs_return_type(method->return_type, FALSE);
   }
 
   arg = method->arguments;
-  // nulable and refences returns
+  // nullable and references returns
   while (arg != NULL) {
-    if ((arg->type.type != TYPE_LITERAL) && (arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERNCE))) {
-      if (arg->type.flags & TYPE_FLAGS_NULLABLE) {
-        emit_docs_type(arg->type, "---@return", "|nil\n");
-      } else {
-        emit_docs_type(arg->type, "---@return", "\n");
-      }
+    if ((arg->type.type != TYPE_LITERAL) && (arg->type.flags & (TYPE_FLAGS_NULLABLE | TYPE_FLAGS_REFERENCE))) {
+      emit_docs_return_type(arg->type, arg->type.flags & TYPE_FLAGS_NULLABLE);
     }
     arg = arg->next;
   }
@@ -2545,16 +2723,18 @@ void emit_docs_method(const char *name, const char *method_name, struct method *
 
 void emit_docs(struct userdata *node, int is_userdata, int emit_creation) {
   while(node) {
-    char *name = (char *)allocate(strlen(node->rename ? node->rename : node->sanatized_name) + 5);
+    char *name = (char *)allocate(strlen(node->rename ? node->rename : node->sanitized_name) + 5);
     if (is_userdata) {
-      sprintf(name, "%s_ud", node->rename ? node->rename : node->sanatized_name);
+      sprintf(name, "%s_ud", node->rename ? node->rename : node->sanitized_name);
     } else {
-      sprintf(name, "%s", node->rename ? node->rename : node->sanatized_name);
+      sprintf(name, "%s", node->rename ? node->rename : node->sanitized_name);
     }
 
 
     fprintf(docs, "-- desc\n");
-    fprintf(docs, "---@class %s\n", name);
+    if (is_userdata) {
+      fprintf(docs, "---@class %s\n", name);
+    }
 
     // enums
     if (node->enums != NULL) {
@@ -2569,10 +2749,16 @@ void emit_docs(struct userdata *node, int is_userdata, int emit_creation) {
       // local userdata
       fprintf(docs, "local %s = {}\n\n", name);
 
-      if (emit_creation) {
+      if (emit_creation && should_emit_creation(node)) {
         // creation function
+        if (node->creation != NULL) {
+          for (int i = 0; i < node->creation_args; ++i) {
+            fprintf(docs, "---@param param%i UNKNOWN\n", i+1);
+          }
+        }
+
         fprintf(docs, "---@return %s\n", name);
-        fprintf(docs, "function %s(", node->rename ? node->rename : node->sanatized_name);
+        fprintf(docs, "function %s(", node->rename ? node->rename : node->sanitized_name);
         if (node->creation == NULL) {
           fprintf(docs, ") end\n\n");
         } else {
@@ -2584,7 +2770,6 @@ void emit_docs(struct userdata *node, int is_userdata, int emit_creation) {
           }
           fprintf(docs, ") end\n\n");
         }
-
       }
     } else {
       // global
@@ -2596,16 +2781,19 @@ void emit_docs(struct userdata *node, int is_userdata, int emit_creation) {
     if (node->fields != NULL) {
       struct userdata_field *field = node->fields;
       while(field) {
+          int valid_mask = (field->type.valid_mask.name != NULL) && (field->type.valid_mask.value != NULL);
+          const char * return_postfix = valid_mask ? "|nil\n" : "\n";
+
           if (field->array_len == NULL) {
             // single value field
             if (field->access_flags & ACCESS_FLAG_READ) {
               fprintf(docs, "-- get field\n");
-              emit_docs_type(field->type, "---@return", "\n");
+              emit_docs_type(field->type, "---@return", return_postfix);
               fprintf(docs, "function %s:%s() end\n\n", name, field->rename ? field->rename : field->name);
             }
             if (field->access_flags & ACCESS_FLAG_WRITE) {
               fprintf(docs, "-- set field\n");
-              emit_docs_type(field->type, "---@param value", "\n");
+              emit_docs_param_type(field->type, "---@param value", "\n");
               fprintf(docs, "function %s:%s(value) end\n\n", name, field->rename ? field->rename : field->name);
             }
           } else {
@@ -2613,13 +2801,13 @@ void emit_docs(struct userdata *node, int is_userdata, int emit_creation) {
             if (field->access_flags & ACCESS_FLAG_READ) {
               fprintf(docs, "-- get array field\n");
               fprintf(docs, "---@param index integer\n");
-              emit_docs_type(field->type, "---@return", "\n");
+              emit_docs_type(field->type, "---@return", return_postfix);
               fprintf(docs, "function %s:%s(index) end\n\n", name, field->rename ? field->rename : field->name);
             }
             if (field->access_flags & ACCESS_FLAG_WRITE) {
               fprintf(docs, "-- set array field\n");
               fprintf(docs, "---@param index integer\n");
-              emit_docs_type(field->type, "---@param value", "\n");
+              emit_docs_param_type(field->type, "---@param value", "\n");
               fprintf(docs, "function %s:%s(index, value) end\n\n", name, field->rename ? field->rename : field->name);
             }
           }
@@ -2652,7 +2840,17 @@ void emit_docs(struct userdata *node, int is_userdata, int emit_creation) {
 
       } else if (alias->type == ALIAS_TYPE_MANUAL) {
           // Cant do a great job, don't know types or return
-          fprintf(docs, "-- desc\nfunction %s:%s(", name, alias->alias);
+          fprintf(docs, "-- desc\n");
+
+          for (int i = 0; i < alias->num_args; ++i) {
+            fprintf(docs, "---@param param%i UNKNOWN\n", i+1);
+          }
+
+          for (int i = 0; i < alias->num_ret; ++i) {
+            fprintf(docs, "---@return UNKNOWN\n");
+          }
+
+          fprintf(docs, "function %s:%s(", name, alias->alias);
           for (int i = 0; i < alias->num_args; ++i) {
             fprintf(docs, "param%i", i+1);
             if (i < alias->num_args-1) {
@@ -2667,44 +2865,6 @@ void emit_docs(struct userdata *node, int is_userdata, int emit_creation) {
     free(name);
     node = node->next;
   }
-}
-
-
-void emit_index_helpers(void) {
-  fprintf(source, "static bool load_function(lua_State *L, const luaL_Reg *list, const uint8_t length, const char* name) {\n");
-  fprintf(source, "    for (uint8_t i = 0; i < length; i++) {\n");
-  fprintf(source, "        if (strcmp(name,list[i].name) == 0) {\n");
-  fprintf(source, "            lua_pushcfunction(L, list[i].func);\n");
-  fprintf(source, "            return true;\n");
-  fprintf(source, "        }\n");
-  fprintf(source, "    }\n");
-  fprintf(source, "    return false;\n");
-  fprintf(source, "}\n\n");
-
-  fprintf(source, "static bool load_enum(lua_State *L, const userdata_enum *list, const uint8_t length, const char* name) {\n");
-  fprintf(source, "    for (uint8_t i = 0; i < length; i++) {\n");
-  fprintf(source, "        if (strcmp(name,list[i].name) == 0) {\n");
-  fprintf(source, "            lua_pushinteger(L, list[i].value);\n");
-  fprintf(source, "            return true;\n");
-  fprintf(source, "        }\n");
-  fprintf(source, "    }\n");
-  fprintf(source, "    return false;\n");
-  fprintf(source, "}\n\n");
-}
-
-void emit_structs(void) {
-  // emit the enum header
-  fprintf(source, "struct userdata_enum {\n");
-  fprintf(source, "    const char *name;\n");
-  fprintf(source, "    int value;\n");
-  fprintf(source, "};\n\n");
-
-  // emit the meta table header
-  fprintf(source, "struct userdata_meta {\n");
-  fprintf(source, "    const char *name;\n");
-  fprintf(source, "    lua_CFunction func;\n");
-  fprintf(source, "    const luaL_Reg *operators;\n");
-  fprintf(source, "};\n\n");
 }
 
 char * output_path = NULL;
@@ -2787,7 +2947,11 @@ int main(int argc, char **argv) {
   }
 
   fprintf(source, "// auto generated bindings, don't manually edit.  See README.md for details.\n");
-  
+
+  fprintf(source, "#include <AP_Scripting/AP_Scripting_config.h>\n\n");
+
+  fprintf(source, "#if AP_SCRIPTING_ENABLED\n\n");
+
   trace(TRACE_GENERAL, "Sanity checking parsed input");
 
   sanity_check_userdata();
@@ -2799,20 +2963,18 @@ int main(int argc, char **argv) {
 
   // for set_and_print_new_error_message deprecate warning
   fprintf(source, "#include <AP_Scripting/lua_scripts.h>\n");
+  // for the various utility methods
+  fprintf(source, "#include <AP_Scripting/generator/gen/generated_cpp_deps.h>\n\n");
+
+  // the generated source uses the Scheduler singleton:
+  fprintf(source, "#include <AP_Scheduler/AP_Scheduler.h>\n");
+  fprintf(source, "extern const AP_HAL::HAL& hal;\n");
 
   trace(TRACE_GENERAL, "Starting emission");
 
   emit_headers(source);
 
   fprintf(source, "\n\n");
-
-  emit_argcheck_helper();
-
-  emit_not_supported_helper();
-
-  emit_structs();
-
-  emit_index_helpers();
 
   emit_userdata_allocators();
 
@@ -2832,14 +2994,17 @@ int main(int argc, char **argv) {
   emit_methods(parsed_userdata);
   emit_index(parsed_userdata);
 
-
+  emit_ap_object_fields();
   emit_methods(parsed_ap_objects);
   emit_index(parsed_ap_objects);
 
-
+  emit_userdata_new_funcs();
   emit_loaders();
 
-  emit_sandbox();
+  // after everything is defined
+  fprintf(source, "#include <AP_Scripting/generator/gen/generated_cpp_loader.h>\n\n");
+
+  fprintf(source, "#endif  // AP_SCRIPTING_ENABLED\n");
 
   fclose(source);
   source = NULL;
@@ -2852,35 +3017,28 @@ int main(int argc, char **argv) {
   free(file_name);
   fprintf(header, "#pragma once\n");
   fprintf(header, "// auto generated bindings, don't manually edit.  See README.md for details.\n");
+  fprintf(header, "#include <AP_Scripting/AP_Scripting_config.h>\n\n");
+  fprintf(header, "#if AP_SCRIPTING_ENABLED\n\n");
   fprintf(header, "#include <AP_Vehicle/AP_Vehicle_Type.h> // needed for APM_BUILD_TYPE #if\n");
   emit_headers(header);
-  fprintf(header, "#include <AP_Scripting/lua/src/lua.hpp>\n");
+  fprintf(header, "\n#include <AP_Scripting/lua/src/lua.hpp>\n");
+  fprintf(header, "#include <AP_Scripting/generator/gen/generated_h_deps.h>\n");
   fprintf(header, "#include <new>\n\n");
 
   emit_userdata_declarations();
   emit_ap_object_declarations();
 
-  fprintf(header, "void load_generated_bindings(lua_State *L);\n");
-  fprintf(header, "void load_generated_sandbox(lua_State *L);\n");
-  fprintf(header, "int binding_argcheck(lua_State *L, int expected_arg_count);\n");
-  fprintf(header, "lua_Integer get_integer(lua_State *L, int arg_num, lua_Integer min_val, lua_Integer max_val);\n");
-  fprintf(header, "int8_t get_int8_t(lua_State *L, int arg_num);\n");
-  fprintf(header, "int16_t get_int16_t(lua_State *L, int arg_num);\n");
-  fprintf(header, "uint8_t get_uint8_t(lua_State *L, int arg_num);\n");
-  fprintf(header, "uint16_t get_uint16_t(lua_State *L, int arg_num);\n");
-  fprintf(header, "float get_number(lua_State *L, int arg_num, float min_val, float max_val);\n");
-  fprintf(header, "uint32_t get_uint32(lua_State *L, int arg_num, uint32_t min_val, uint32_t max_val);\n");
-  fprintf(header, "int new_ap_object(lua_State *L, size_t size, const char * name);\n");
-
   struct userdata * node = parsed_singletons;
   while (node) {
     if (!(node->flags & UD_FLAG_LITERAL) && (node->methods != NULL)) {
       start_dependency(header, node->dependency);
-      fprintf(header, "%s * check_%s(lua_State *L);\n", node->name, node->sanatized_name);
+      fprintf(header, "%s * check_%s(lua_State *L);\n", node->name, node->sanitized_name);
       end_dependency(header, node->dependency);
     }
     node = node->next;
   }
+
+  fprintf(header, "#endif  // AP_SCRIPTING_ENABLED\n");
 
   fclose(header);
   header = NULL;
@@ -2916,7 +3074,17 @@ int main(int argc, char **argv) {
     while(alias) {
       if (alias->type == ALIAS_TYPE_MANUAL) {
           // Cant do a great job, don't know types or return
-          fprintf(docs, "-- desc\nfunction %s(", alias->alias);
+          fprintf(docs, "-- desc\n");
+
+          for (int i = 0; i < alias->num_args; ++i) {
+            fprintf(docs, "---@param param%i UNKNOWN\n", i+1);
+          }
+
+          for (int i = 0; i < alias->num_ret; ++i) {
+            fprintf(docs, "---@return UNKNOWN\n");
+          }
+
+          fprintf(docs, "function %s(", alias->alias);
           for (int i = 0; i < alias->num_args; ++i) {
             fprintf(docs, "param%i", i+1);
             if (i < alias->num_args-1) {

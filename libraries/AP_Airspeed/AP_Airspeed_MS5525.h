@@ -18,17 +18,11 @@
   backend driver for airspeed from I2C
  */
 
-#include <AP_HAL/AP_HAL_Boards.h>
-
-#ifndef AP_AIRSPEED_MS5525_ENABLED
-#define AP_AIRSPEED_MS5525_ENABLED AP_AIRSPEED_BACKEND_DEFAULT_ENABLED
-#endif
+#include "AP_Airspeed_config.h"
 
 #if AP_AIRSPEED_MS5525_ENABLED
 
 #include <AP_HAL/AP_HAL.h>
-#include <AP_Param/AP_Param.h>
-#include <AP_HAL/utility/OwnPtr.h>
 #include <AP_HAL/I2CDevice.h>
 #include <utility>
 
@@ -44,8 +38,10 @@ public:
     };
 
     AP_Airspeed_MS5525(AP_Airspeed &frontend, uint8_t _instance, MS5525_ADDR address);
-    ~AP_Airspeed_MS5525(void) {}
-    
+    ~AP_Airspeed_MS5525(void) {
+        delete dev;
+    }
+
     // probe and initialise the sensor
     bool init() override;
 
@@ -81,8 +77,8 @@ private:
     bool ignore_next;
     uint8_t cmd_sent;
     MS5525_ADDR _address;
-    
-    AP_HAL::OwnPtr<AP_HAL::I2CDevice> dev;
+
+    AP_HAL::I2CDevice *dev;
 };
 
 #endif  // AP_AIRSPEED_MS5525_ENABLED

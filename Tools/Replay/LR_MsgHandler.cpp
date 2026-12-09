@@ -289,6 +289,12 @@ void LR_MsgHandler_REPH::process_message(uint8_t *msgbytes)
     AP::dal().handle_message(msg, ekf2, ekf3);
 }
 
+void LR_MsgHandler_RSLL::process_message(uint8_t *msgbytes)
+{
+    MSG_CREATE(RSLL, msgbytes);
+    AP::dal().handle_message(msg, ekf2, ekf3);
+}
+
 void LR_MsgHandler_REVH::process_message(uint8_t *msgbytes)
 {
     MSG_CREATE(REVH, msgbytes);
@@ -323,4 +329,10 @@ void LR_MsgHandler_PARM::process_message(uint8_t *msg)
 
     float value = require_field_float(msg, "Value");
     set_parameter(parameter_name, value);
+}
+
+void LR_MsgHandler_RTER::process_message(uint8_t *msgbytes)
+{
+    MSG_CREATE(RTER, msgbytes);
+    AP::dal().handle_message(msg, ekf2, ekf3);
 }

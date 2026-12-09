@@ -493,7 +493,7 @@ bool AP_GPS_NMEA::_term_complete()
                 }
                 const float dist = uh.baseline_length;
                 const float bearing = uh.heading;
-                const float alt_diff = dist*tanf(radians(-uh.pitch));
+                const float alt_diff = dist*sinf(radians(-uh.pitch));
                 state.relPosHeading = bearing;
                 state.relPosLength = dist;
                 state.relPosD = alt_diff;
@@ -629,7 +629,7 @@ bool AP_GPS_NMEA::_term_complete()
         //
         case _GPS_SENTENCE_RMC + 7: // Speed (GPRMC)
         case _GPS_SENTENCE_VTG + 5: // Speed (VTG)
-            _new_speed = (_parse_decimal_100(_term) * 514) / 1000;       // knots-> m/sec, approximiates * 0.514
+            _new_speed = (_parse_decimal_100(_term) * 514) / 1000;       // knots-> m/sec, approximates * 0.514
             break;
         case _GPS_SENTENCE_HDT + 1: // Course (HDT)
             _new_gps_yaw = _parse_decimal_100(_term);
@@ -704,14 +704,14 @@ void AP_GPS_NMEA::parse_agrica_field(uint16_t term_number, const char *term)
         ag.heading_status = atol(term);
         break;
     case 25 ... 26:
-        ag.vel_NED[term_number-25] = atof(term);
+        ag.vel_NED[term_number-25] = strtof(term, nullptr);
         break;
     case 27:
         // AGRIC gives velocity up
-        ag.vel_NED.z = -atof(term);
+        ag.vel_NED.z = -strtof(term, nullptr);
         break;
     case 28 ... 30:
-        ag.vel_stddev[term_number-28] = atof(term);
+        ag.vel_stddev[term_number-28] = strtof(term, nullptr);
         break;
     case 31:
         ag.lat = atof(term);
@@ -720,16 +720,16 @@ void AP_GPS_NMEA::parse_agrica_field(uint16_t term_number, const char *term)
         ag.lng = atof(term);
         break;
     case 33:
-        ag.alt = atof(term);
+        ag.alt = strtof(term, nullptr);
         break;
     case 49:
         ag.itow = atol(term);
         break;
     case 37 ... 39:
-        ag.pos_stddev[term_number-37] = atof(term);
+        ag.pos_stddev[term_number-37] = strtof(term, nullptr);
         break;
     case 52:
-        ag.undulation = atof(term);
+        ag.undulation = strtof(term, nullptr);
         break;
     }
 }
@@ -754,16 +754,16 @@ void AP_GPS_NMEA::parse_uniheadinga_field(uint16_t term_number, const char *term
     auto &uh = _uniheadinga;
     switch (term_number) {
     case 4:
-        uh.baseline_length = atof(term);
+        uh.baseline_length = strtof(term, nullptr);
         break;
     case 5:
-        uh.heading = atof(term);
+        uh.heading = strtof(term, nullptr);
         break;
     case 6:
-        uh.pitch = atof(term);
+        uh.pitch = strtof(term, nullptr);
         break;
     case 8:
-        uh.heading_sd = atof(term);
+        uh.heading_sd = strtof(term, nullptr);
         break;
     }
 }
@@ -776,7 +776,7 @@ void AP_GPS_NMEA::parse_versiona_field(uint16_t term_number, const char *term)
     // ::printf("VERSIONA[%u]='%s'\n", term_number, term);
     auto &v = _versiona;
 #pragma GCC diagnostic push
-#if defined(__GNUC__) &&  __GNUC__ >= 10
+#if defined(__GNUC__) &&  __GNUC__ >= 9
 #pragma GCC diagnostic ignored "-Wstringop-truncation"
 #endif
     switch (term_number) {
@@ -850,7 +850,7 @@ void AP_GPS_NMEA::send_config(void)
         return;
     }
     last_config_ms = now_ms;
-    const uint16_t rate_ms = gps._rate_ms[state.instance];
+    const uint16_t rate_ms = params.rate_ms;
 #if AP_GPS_NMEA_UNICORE_ENABLED
     const float rate_s = rate_ms * 0.001;
 #endif
@@ -957,9 +957,9 @@ bool AP_GPS_NMEA::get_lag(float &lag_sec) const
     return true;
 }
 
+#if HAL_LOGGING_ENABLED
 void AP_GPS_NMEA::Write_AP_Logger_Log_Startup_messages() const
 {
-#if HAL_LOGGING_ENABLED
     AP_GPS_Backend::Write_AP_Logger_Log_Startup_messages();
 #if AP_GPS_NMEA_UNICORE_ENABLED
     if (_have_unicore_versiona) {
@@ -970,7 +970,7 @@ void AP_GPS_NMEA::Write_AP_Logger_Log_Startup_messages() const
                                     _versiona.build_date);
     }
 #endif
-#endif
 }
+#endif
 
 #endif // AP_GPS_NMEA_ENABLED

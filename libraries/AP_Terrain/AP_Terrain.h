@@ -14,16 +14,7 @@
  */
 #pragma once
 
-#include <AP_HAL/AP_HAL_Boards.h>
-#include <AP_Filesystem/AP_Filesystem_config.h>
-
-#ifndef AP_TERRAIN_AVAILABLE
-#if HAVE_FILESYSTEM_SUPPORT && defined(HAL_BOARD_TERRAIN_DIRECTORY)
-#define AP_TERRAIN_AVAILABLE 1
-#else
-#define AP_TERRAIN_AVAILABLE 0
-#endif
-#endif
+#include "AP_Terrain_config.h"
 
 #if AP_TERRAIN_AVAILABLE
 
@@ -31,6 +22,7 @@
 #include <AP_Common/Location.h>
 #include <AP_Param/AP_Param.h>
 #include <GCS_MAVLink/GCS_MAVLink.h>
+#include <AP_Logger/AP_Logger_config.h>
 
 #define TERRAIN_DEBUG 0
 
@@ -54,10 +46,16 @@
 #define TERRAIN_GRID_BLOCK_SIZE_Y (TERRAIN_GRID_MAVLINK_SIZE*TERRAIN_GRID_BLOCK_MUL_Y)
 
 // number of grid_blocks in the LRU memory cache
+#ifndef TERRAIN_GRID_BLOCK_CACHE_SIZE
 #define TERRAIN_GRID_BLOCK_CACHE_SIZE 12
+#endif
 
 // format of grid on disk
 #define TERRAIN_GRID_FORMAT_VERSION 1
+
+// min minor version for data read from microSD
+// raise this to force a refresh of data from the terrain servers
+#define TERRAIN_VERSION_MINOR_MIN 1
 
 // we allow for a 2cm discrepancy in the grid corners. This is to
 // account for different rounding in terrain DAT file generators using
@@ -109,15 +107,19 @@ public:
 
     bool pre_arm_checks(char *failure_msg, uint8_t failure_msg_len) const;
 
+#if HAL_GCS_ENABLED
     // send any pending terrain request message
-    bool send_cache_request(mavlink_channel_t chan);
-    void send_request(mavlink_channel_t chan);
+    bool send_cache_request(class GCS_MAVLINK &link);
+    void send_request(GCS_MAVLINK &link);
 
     // handle terrain data and reports from GCS
-    void send_terrain_report(mavlink_channel_t chan, const Location &loc, bool extrapolate);
-    void handle_data(mavlink_channel_t chan, const mavlink_message_t &msg);
-    void handle_terrain_check(mavlink_channel_t chan, const mavlink_message_t &msg);
+    // send a terrain report for the current location, extrapolating height as we do for navigation:
+    void send_report(GCS_MAVLINK &link);
+    // send a terrain report or Location loc
+    void send_terrain_report(GCS_MAVLINK &link, const Location &loc, bool extrapolate);
+    void handle_terrain_check(GCS_MAVLINK &link, const mavlink_message_t &msg);
     void handle_terrain_data(const mavlink_message_t &msg);
+#endif
 
     /*
       find the terrain height in meters above sea level for a location
@@ -176,15 +178,22 @@ public:
      */
     float lookahead(float bearing, float distance, float climb_ratio);
 
+#if HAL_LOGGING_ENABLED
     /*
       log terrain status to AP_Logger
      */
     void log_terrain_data();
+#endif
 
     /*
       get some statistics for TERRAIN_REPORT
      */
     void get_statistics(uint16_t &pending, uint16_t &loaded) const;
+
+    /*
+      get grid spacing in meters
+     */
+    uint16_t get_grid_spacing() const { return MAX(grid_spacing, 0); };
 
     /*
       returns true if initialisation failed because out-of-memory
@@ -196,6 +205,10 @@ public:
       be called when the vehicle is definately on the ground
      */
     void set_reference_location(void);
+
+#if HAL_GCS_ENABLED
+    void handle_message(GCS_MAVLINK &link, const mavlink_message_t &msg);
+#endif  // HAL_GCS_ENABLED
 
 private:
     // allocate the terrain subsystem data
@@ -233,6 +246,10 @@ private:
         // rounded latitude/longitude in degrees. 
         int16_t lon_degrees;
         int8_t lat_degrees;
+
+        // minor version. Note! this and any bytes after this are
+        // excluded from the CRC for backwards compatibility
+        uint8_t version_minor;
     };
 
     /*
@@ -312,11 +329,13 @@ private:
     */
     bool check_bitmap(const struct grid_block &grid, uint8_t idx_x, uint8_t idx_y);
 
+#if HAL_GCS_ENABLED
     /*
       request any missing 4x4 grids from a block
     */
-    bool request_missing(mavlink_channel_t chan, struct grid_cache &gcache);
-    bool request_missing(mavlink_channel_t chan, const struct grid_info &info);
+    bool request_missing(class GCS_MAVLINK &link, struct grid_cache &gcache);
+    bool request_missing(GCS_MAVLINK &link, const struct grid_info &info);
+#endif  // HAL_GCS_ENABLED
 
     /*
       look for blocks that need to be read/written to disk
@@ -367,10 +386,21 @@ private:
     AP_Int16 grid_spacing; // meters between grid points
     AP_Int16 options; // option bits
     AP_Float offset_max;
+    AP_Int16 config_cache_size;
 
     enum class Options {
         DisableDownload = (1U<<0),
+        DisableDisk = (1U<<1),
+        AcceptOldData = (1U<<2),
     };
+
+    inline bool option_set(enum Options option) const {
+        return (options.get() & uint16_t(option)) != 0;
+    }
+
+    inline bool diskless() const {
+        return option_set(Options::DisableDisk);
+    }
 
     // cache of grids in memory, LRU
     uint8_t cache_size = 0;
@@ -387,8 +417,10 @@ private:
     volatile enum DiskIoState disk_io_state;
     union grid_io_block disk_block;
 
+#if HAL_GCS_ENABLED
     // last time we asked for more grids
     uint32_t last_request_time_ms[MAVLINK_COMM_NUM_BUFFERS];
+#endif
 
     static const uint64_t bitmap_mask = (((uint64_t)1U)<<(TERRAIN_GRID_BLOCK_MUL_X*TERRAIN_GRID_BLOCK_MUL_Y)) - 1;
 
@@ -463,6 +495,9 @@ private:
     bool memory_alloc_failed;
 
     static AP_Terrain *singleton;
+
+    // true if we have found old disk blocks when loading
+    bool found_old_data;
 };
 
 namespace AP {

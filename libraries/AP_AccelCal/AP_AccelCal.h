@@ -5,7 +5,8 @@
 
 #ifndef HAL_INS_ACCELCAL_ENABLED
 #if HAL_GCS_ENABLED
-#define HAL_INS_ACCELCAL_ENABLED 1
+#include <AP_InertialSensor/AP_InertialSensor_config.h>
+#define HAL_INS_ACCELCAL_ENABLED AP_INERTIALSENSOR_ENABLED
 #else
 #define HAL_INS_ACCELCAL_ENABLED 0
 #endif
@@ -27,7 +28,7 @@ public:
     { update_status(); }
 
     // start all the registered calibrations
-    void start(GCS_MAVLINK *gcs);
+    void start(GCS_MAVLINK *gcs, uint8_t sysid, uint8_t compid);
 
     // called on calibration cancellation
     void cancel();
@@ -45,7 +46,7 @@ public:
     static void register_client(AP_AccelCal_Client* client);
 
 #if HAL_GCS_ENABLED
-    void handle_command_ack(const mavlink_command_ack_t &packet);
+    void handle_command_ack(const mavlink_command_ack_t &packet, uint8_t src_sysid, uint8_t src_compid);
 #endif
 
     // true if we are in a calibration process
@@ -53,6 +54,8 @@ public:
 
 private:
     class GCS_MAVLINK *_gcs;
+    uint8_t _sysid;
+    uint8_t _compid;
     bool _use_gcs_snoop;
     bool _waiting_for_mavlink_ack = false;
     uint32_t _last_position_request_ms;

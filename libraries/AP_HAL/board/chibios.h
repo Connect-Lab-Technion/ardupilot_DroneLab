@@ -4,6 +4,10 @@
 
 #define HAL_BOARD_NAME "ChibiOS"
 
+#ifdef HAL_HAVE_PIXRACER_LED
+#error "use AP_NOTIFY_GPIO_LED_RGB_ENABLED in place of HAL_HAVE_PIXRACER_LED (and rename your pins!)"
+#endif
+
 #if HAL_MEMORY_TOTAL_KB >= 1000
 #define HAL_MEM_CLASS HAL_MEM_CLASS_1000
 #elif HAL_MEMORY_TOTAL_KB >= 500
@@ -18,11 +22,12 @@
 #define HAL_MEM_CLASS HAL_MEM_CLASS_20
 #endif
 
-#ifndef HAL_GPIO_LED_ON
-#define HAL_GPIO_LED_ON           0
-#endif
-#ifndef HAL_GPIO_LED_OFF
-#define HAL_GPIO_LED_OFF          1
+// FIXME: BOARD_FLASH_SIZE is not adjusted for flash pages used for
+// storage, for the bootloader sector or for wasted pages (eg. defunct
+// OSD storage page).  These all impact the amount of space we have
+// for storing program!
+#ifndef HAL_PROGRAM_SIZE_LIMIT_KB
+#define HAL_PROGRAM_SIZE_LIMIT_KB (BOARD_FLASH_SIZE+EXT_FLASH_SIZE_MB*1024)
 #endif
 
 #ifndef HAL_NUM_CAN_IFACES
@@ -59,12 +64,12 @@
 #define HAL_WITH_EKF_DOUBLE HAL_HAVE_HARDWARE_DOUBLE
 #endif
 
+#ifdef __cplusplus
 // allow for static semaphores
 #include <AP_HAL_ChibiOS/Semaphores.h>
 #define HAL_Semaphore ChibiOS::Semaphore
-
-#include <AP_HAL/EventHandle.h>
-#define HAL_EventHandle AP_HAL::EventHandle
+#define HAL_BinarySemaphore ChibiOS::BinarySemaphore
+#endif
 
 /* string names for well known SPI devices */
 #define HAL_BARO_MS5611_NAME "ms5611"
@@ -101,10 +106,7 @@
 #define CHIBIOS_SHORT_BOARD_NAME CHIBIOS_BOARD_NAME
 #endif
 
-#ifndef CONFIG_HAL_BOARD_SUBTYPE
-// allow for generic boards
-#define CONFIG_HAL_BOARD_SUBTYPE HAL_BOARD_SUBTYPE_CHIBIOS_GENERIC
-#endif
+#define CONFIG_HAL_BOARD_SUBTYPE HAL_BOARD_SUBTYPE_NONE
 
 // we support RC serial for BLHeli pass-thru
 #ifndef HAL_SUPPORT_RCOUT_SERIAL
@@ -119,4 +121,69 @@
 // put all storage of files under /APM directory
 #ifndef HAL_BOARD_STORAGE_DIRECTORY
 #define HAL_BOARD_STORAGE_DIRECTORY "/APM"
+#endif
+
+#if defined(STM32_WSPI_USE_QUADSPI1) && STM32_WSPI_USE_QUADSPI1
+#define HAL_USE_QUADSPI1 TRUE
+#else
+#define HAL_USE_QUADSPI1 FALSE
+#endif
+#if defined(STM32_WSPI_USE_QUADSPI2) && STM32_WSPI_USE_QUADSPI2
+#define HAL_USE_QUADSPI2 TRUE
+#else
+#define HAL_USE_QUADSPI2 FALSE
+#endif
+#if defined(STM32_WSPI_USE_OCTOSPI1) && STM32_WSPI_USE_OCTOSPI1
+#define HAL_USE_OCTOSPI1 TRUE
+#else
+#define HAL_USE_OCTOSPI1 FALSE
+#endif
+#if defined(STM32_WSPI_USE_OCTOSPI2) && STM32_WSPI_USE_OCTOSPI2
+#define HAL_USE_OCTOSPI2 TRUE
+#else
+#define HAL_USE_OCTOSPI2 FALSE
+#endif
+#define HAL_USE_QUADSPI (HAL_USE_QUADSPI1 || HAL_USE_QUADSPI2)
+#define HAL_USE_OCTOSPI (HAL_USE_OCTOSPI1 || HAL_USE_OCTOSPI2)
+
+#ifndef HAL_INS_RATE_LOOP
+#if defined(STM32H7) || defined(STM32F7) || (defined(STM32F4) \
+    && defined(INS_MAX_INSTANCES) && INS_MAX_INSTANCES == 1)
+/* F405 tested successfully with:
+   INS_GYRO_RATE = 1 (2kHz)
+   SCHED_LOOP_RATE = 200
+   FSTRATE_DIV = 2 (1kHz)
+   FSTRATE_ENABLE = 1
+   SERVO_DSHOT_RATE = 1 (1kHz)*/
+#define HAL_INS_RATE_LOOP 1
+#else
+#define HAL_INS_RATE_LOOP 0
+#endif
+#endif
+
+#ifndef AP_NOTIFY_TONEALARM_ENABLED
+#define AP_NOTIFY_TONEALARM_ENABLED ((defined(HAL_PWM_ALARM) || HAL_DSHOT_ALARM_ENABLED))
+#endif
+
+#ifndef AP_NOTIFY_BUZZER_ENABLED
+#define AP_NOTIFY_BUZZER_ENABLED 1
+#endif
+
+#ifndef AP_BOARDCONFIG_MCU_MEMPROTECT_ENABLED
+#define AP_BOARDCONFIG_MCU_MEMPROTECT_ENABLED 0
+#endif  // AP_BOARDCONFIG_MCU_MEMPROTECT_ENABLED
+
+#ifndef AP_CPU_IDLE_STATS_ENABLED
+#define AP_CPU_IDLE_STATS_ENABLED HAL_PROGRAM_SIZE_LIMIT_KB > 1024
+#endif
+
+#if defined(STM32H7) && HAL_MEM_CLASS >= HAL_MEM_CLASS_1000
+// 32k gives huge performance improvements on boards that can cope
+// the memory check excludes things like STM32H750 and STM32H730
+#ifndef AP_FATFS_MAX_IO_SIZE
+#define AP_FATFS_MAX_IO_SIZE 32768
+#endif
+#ifndef AP_FATFS_MIN_IO_SIZE
+#define AP_FATFS_MIN_IO_SIZE 4096
+#endif
 #endif

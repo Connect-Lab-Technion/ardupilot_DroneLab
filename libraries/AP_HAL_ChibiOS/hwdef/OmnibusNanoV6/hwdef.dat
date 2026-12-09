@@ -4,8 +4,8 @@
 
 MCU STM32F4xx STM32F405xx
 
-# board ID for firmware load
-APJ_BOARD_ID 133
+# board ID. See Tools/AP_Bootloader/board_types.txt
+APJ_BOARD_ID AP_HW_OMNIBUSNANOV6
 
 # crystal frequency
 OSCILLATOR_HZ 8000000
@@ -87,8 +87,8 @@ PA8 LED OUTPUT HIGH GPIO(41)
 # use active buzzer instead
 PB4 BUZZER OUTPUT GPIO(80) LOW
 define HAL_BUZZER_PIN 80
-define HAL_BUZZER_ON 1
-define HAL_BUZZER_OFF 0
+
+
 
 PA11 OTG_FS_DM OTG1
 PA12 OTG_FS_DP OTG1
@@ -120,7 +120,7 @@ BARO BMP280 SPI:bmp280
 # no built-in compass, but probe the i2c bus for all possible
 # external compass types
 define ALLOW_ARM_NO_COMPASS
-define HAL_PROBE_EXTERNAL_I2C_COMPASSES
+define AP_COMPASS_PROBING_ENABLED 1
 define HAL_I2C_INTERNAL_MASK 0
 
 STORAGE_FLASH_PAGE 1
@@ -138,18 +138,14 @@ define HAL_BATT_CURR_SCALE 18.2
 define BOARD_RSSI_ANA_PIN 0
 
 
-define HAL_GPIO_A_LED_PIN 41
+define AP_NOTIFY_GPIO_LED_1_ENABLED 1
+define AP_NOTIFY_GPIO_LED_1_PIN 41
 
 define OSD_ENABLED 1
 define HAL_OSD_TYPE_DEFAULT 1
 
-#To complementary channels work we define this
-define STM32_PWM_USE_ADVANCED TRUE
-
 #font for the osd
 ROMFS_WILDCARD libraries/AP_OSD/fonts/font*.bin
 
-define HAL_MOUNT_ENABLED 0
-
 # minimal drivers to reduce flash usage
-include ../include/minimal.inc
+include ../include/minimize_fpv_osd.inc

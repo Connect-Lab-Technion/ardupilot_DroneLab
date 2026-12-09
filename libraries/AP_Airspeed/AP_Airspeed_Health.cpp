@@ -1,3 +1,7 @@
+#include "AP_Airspeed_config.h"
+
+#if AP_AIRSPEED_ENABLED
+
 #include "AP_Airspeed.h"
 
 #include <AP_Common/AP_Common.h>
@@ -50,7 +54,7 @@ void AP_Airspeed::check_sensor_ahrs_wind_max_failures(uint8_t i)
     // check for airspeed consistent with wind and vehicle velocity using the EKF
     uint32_t age_ms;
     float innovation, innovationVariance;
-    if (AP::ahrs().airspeed_health_data(innovation, innovationVariance, age_ms) && age_ms < 1000 && is_positive(innovationVariance)) {
+    if (AP::ahrs().airspeed_health_data(i, innovation, innovationVariance, age_ms) && age_ms < 1000 && is_positive(innovationVariance)) {
         state[i].failures.test_ratio = fabsf(innovation) / safe_sqrt(innovationVariance);
     } else {
         state[i].failures.test_ratio = 0.0f;
@@ -64,8 +68,9 @@ void AP_Airspeed::check_sensor_ahrs_wind_max_failures(uint8_t i)
         }
         data_is_inconsistent = state[i].failures.test_ratio > gate_size;
     }
-
-    const float speed_diff = fabsf(state[i].airspeed-gps.ground_speed());
+    
+    const auto gps_speed = gps.velocity().length();
+    const float speed_diff = fabsf(state[i].airspeed-gps_speed);
     const bool data_is_implausible = is_positive(_wind_max) && speed_diff > _wind_max;
     // update health_probability with LowPassFilter
     if (data_is_implausible || data_is_inconsistent) {
@@ -119,3 +124,5 @@ void AP_Airspeed::check_sensor_ahrs_wind_max_failures(uint8_t i)
     }
 #endif // HAL_BUILD_AP_PERIPH
 }
+
+#endif  // AP_AIRSPEED_ENABLED

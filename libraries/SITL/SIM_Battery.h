@@ -22,17 +22,19 @@
 
 namespace SITL {
 
-/*
-  class to describe a motor position
- */
 class Battery {
 public:
     void setup(float _capacity_Ah, float _resistance, float _max_voltage);
 
     void init_voltage(float voltage);
+    void init_capacity(float capacity);
 
     void set_current(float current_amps);
     float get_voltage(void) const;
+    float get_capacity(void) const { return capacity_Ah; }
+
+    // return battery temperature in Kelvin:
+    float get_temperature(void) const { return temperature.kelvin; }
 
 private:
     float capacity_Ah;
@@ -41,6 +43,11 @@ private:
     float voltage_set;
     float remaining_Ah;
     uint64_t last_us;
+
+    struct {
+        float kelvin = 273;
+        uint64_t last_update_micros;
+    } temperature;
 
     // 10Hz filter for battery voltage
     LowPassFilterFloat voltage_filter{10};

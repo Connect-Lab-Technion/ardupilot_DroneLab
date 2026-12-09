@@ -28,7 +28,9 @@
 
 #include <AP_HAL/Semaphores.h>
 
-#define PROXIMITY_MAX_INSTANCES             3   // Maximum number of proximity sensor instances available on this platform
+#ifndef AP_PROXIMITY_MAX_INSTANCES 
+  #define AP_PROXIMITY_MAX_INSTANCES             5   // Maximum number of proximity sensor instances available on this platform
+#endif
 #define PROXIMITY_SENSOR_ID_START 10
 
 class AP_Proximity_Backend;
@@ -48,19 +50,51 @@ public:
     enum class Type {
         None    = 0,
         // 1 was SF40C_v09
+#if AP_PROXIMITY_MAV_ENABLED
         MAV     = 2,
+#endif
+#if AP_PROXIMITY_TERARANGERTOWER_ENABLED
         TRTOWER = 3,
+#endif
+#if AP_PROXIMITY_RANGEFINDER_ENABLED
         RangeFinder = 4,
+#endif
+#if AP_PROXIMITY_RPLIDARA2_ENABLED
         RPLidarA2 = 5,
+#endif
+#if AP_PROXIMITY_TERARANGERTOWEREVO_ENABLED
         TRTOWEREVO = 6,
+#endif
+#if AP_PROXIMITY_LIGHTWARE_SF40C_ENABLED
         SF40C = 7,
+#endif
+#if AP_PROXIMITY_LIGHTWARE_SF45B_ENABLED
         SF45B = 8,
-#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+#endif
+#if AP_PROXIMITY_SITL_ENABLED
         SITL    = 10,
+#endif
+#if AP_PROXIMITY_AIRSIMSITL_ENABLED
         AirSimSITL = 12,
 #endif
+#if AP_PROXIMITY_CYGBOT_ENABLED
         CYGBOT_D1 = 13,
+#endif
+#if AP_PROXIMITY_DRONECAN_ENABLED
         DroneCAN = 14,
+#endif
+#if AP_PROXIMITY_SCRIPTING_ENABLED
+        Scripting = 15,
+#endif
+#if AP_PROXIMITY_LD06_ENABLED
+        LD06 = 16,
+#endif
+#if AP_PROXIMITY_MR72_ENABLED
+        MR72 = 17,
+#endif
+#if AP_PROXIMITY_HEXSOONRADAR_ENABLED
+        Hexsoon_Radar = 18,
+#endif
     };
 
     enum class Status {
@@ -70,7 +104,7 @@ public:
     };
 
     // detect and initialise any available proximity sensors
-    void init();
+    __INITFUNC__ void init();
 
     // update state of all proximity sensors. Should be called at high rate from main loop
     void update();
@@ -86,14 +120,16 @@ public:
 
     // return sensor health
     Status get_instance_status(uint8_t instance) const;
+
+    // Returns status of first good sensor. If no good sensor found, returns status of last instance sensor 
     Status get_status() const;
 
     // prearm checks
     bool prearm_healthy(char *failure_msg, const uint8_t failure_msg_len) const;
 
     // get maximum and minimum distances (in meters)
-    float distance_max() const;
-    float distance_min() const;
+    float distance_max_m() const;
+    float distance_min_m() const;
 
     //
     // 3D boundary related methods
@@ -140,8 +176,8 @@ public:
     //
 
     // get distance upwards in meters. returns true on success
-    bool get_upward_distance(uint8_t instance, float &distance) const;
-    bool get_upward_distance(float &distance) const;
+    bool get_upward_distance(uint8_t instance, float &distance_m) const;
+    bool get_upward_distance(float &distance_m) const;
 
     // set alt as read from downward facing rangefinder. Tilt is already adjusted for
     void set_rangefinder_alt(bool use, bool healthy, float alt_cm);
@@ -153,12 +189,19 @@ public:
     struct Proximity_State {
         uint8_t instance;   // the instance number of this proximity sensor
         Status status;      // sensor status
+
+        const struct AP_Param::GroupInfo *var_info; // stores extra parameter information for the sensor (if it exists)
     };
+
+    static const struct AP_Param::GroupInfo *backend_var_info[AP_PROXIMITY_MAX_INSTANCES];
 
     // parameter list
     static const struct AP_Param::GroupInfo var_info[];
 
     static AP_Proximity *get_singleton(void) { return _singleton; };
+
+    // return backend object for Lua scripting
+    AP_Proximity_Backend *get_backend(uint8_t id) const;
 
     // 3D boundary
     AP_Proximity_Boundary_3D boundary;
@@ -168,37 +211,37 @@ public:
 
     // get proximity address (for AP_Periph CAN)
     uint8_t get_address(uint8_t id) const {
-        return id >= PROXIMITY_MAX_INSTANCES? 0 : uint8_t(params[id].address.get());
+        return id >= AP_PROXIMITY_MAX_INSTANCES? 0 : uint8_t(params[id].address.get());
     }
 
 protected:
 
     // parameters for backends
-    AP_Proximity_Params params[PROXIMITY_MAX_INSTANCES];
+    AP_Proximity_Params params[AP_PROXIMITY_MAX_INSTANCES];
 
 private:
     static AP_Proximity *_singleton;
-    Proximity_State state[PROXIMITY_MAX_INSTANCES];
-    AP_Proximity_Backend *drivers[PROXIMITY_MAX_INSTANCES];
+    Proximity_State state[AP_PROXIMITY_MAX_INSTANCES];
+    AP_Proximity_Backend *drivers[AP_PROXIMITY_MAX_INSTANCES];
     uint8_t num_instances;
 
     // return true if the given instance exists
     bool valid_instance(uint8_t i) const;
 
     // parameters for all instances
-    AP_Int8 _raw_log_enable;                           // enable logging raw distances
-    AP_Int8 _ign_gnd_enable;                           // true if land detection should be enabled
-    AP_Float _filt_freq;                               // cutoff frequency for low pass filter
-    AP_Float _alt_min;                                 // Minimum altitude -in meters- below which proximity should not work.
+    AP_Int8 _raw_log_enable;                    // enable logging raw distances
+    AP_Int8 _ign_gnd_enable;                    // true if land detection should be enabled
+    AP_Float _filt_freq;                        // cutoff frequency for low pass filter
+    AP_Float _alt_min_m;                        // Minimum altitude -in meters- below which proximity should not work.
 
     // get alt from rangefinder in meters. This reading is corrected for vehicle tilt
     bool get_rangefinder_alt(float &alt_m) const;
 
     struct RangeFinderState {
-        bool use;                          // true if enabled
-        bool healthy;                      // true if we can trust the altitude from the rangefinder
-        int16_t alt_cm;                    // tilt compensated altitude (in cm) from rangefinder
-        uint32_t last_downward_update_ms;  // last update ms
+        bool use;                               // true if enabled
+        bool healthy;                           // true if we can trust the altitude from the rangefinder
+        int16_t alt_cm;                         // tilt compensated altitude (in cm) from rangefinder
+        uint32_t last_downward_update_ms;       // last update ms
     } _rangefinder_state;
 
     HAL_Semaphore detect_sem;

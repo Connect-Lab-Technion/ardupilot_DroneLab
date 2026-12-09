@@ -16,12 +16,14 @@
  */
 
 
+#include "AP_PiccoloCAN_config.h"
+
+#if AP_PICCOLOCAN_ENABLED
+
 #include <AP_HAL/AP_HAL.h>
 #include <AP_AHRS/AP_AHRS.h>
 
 #include "AP_PiccoloCAN.h"
-
-#if HAL_PICCOLO_CAN_ENABLE
 
 #include <AP_Param/AP_Param.h>
 #include <AP_BoardConfig/AP_BoardConfig.h>
@@ -31,9 +33,11 @@
 #include <AP_HAL/utility/sparse-endian.h>
 #include <SRV_Channel/SRV_Channel.h>
 #include <GCS_MAVLink/GCS.h>
-#include <AP_Logger/AP_Logger.h>
+#include <AP_CANManager/AP_CANManager.h>
 
 #include <AP_EFI/AP_EFI_Currawong_ECU.h>
+#include <AP_Generator/AP_Generator_Cortex.h>
+#include <AP_Servo_Telem/AP_Servo_Telem.h>
 
 #include <stdio.h>
 
@@ -45,17 +49,7 @@
 #include <AP_PiccoloCAN/piccolo_protocol/ServoProtocol.h>
 #include <AP_PiccoloCAN/piccolo_protocol/ServoPackets.h>
 
-// Protocol files for the ECU
-#include <AP_PiccoloCAN/piccolo_protocol/ECUProtocol.h>
-#include <AP_PiccoloCAN/piccolo_protocol/ECUPackets.h>
-
 extern const AP_HAL::HAL& hal;
-
-#if HAL_CANMANAGER_ENABLED
-#define debug_can(level_debug, fmt, args...) do { AP::can().log_text(level_debug, "PiccoloCAN", fmt, ##args); } while (0)
-#else
-#define debug_can(level_debug, fmt, args...)
-#endif
 
 // table of user-configurable Piccolo CAN bus parameters
 const AP_Param::GroupInfo AP_PiccoloCAN::var_info[] = {
@@ -111,14 +105,12 @@ const AP_Param::GroupInfo AP_PiccoloCAN::var_info[] = {
 AP_PiccoloCAN::AP_PiccoloCAN()
 {
     AP_Param::setup_object_defaults(this, var_info);
-
-    debug_can(AP_CANManager::LOG_INFO, "PiccoloCAN: constructed\n\r");
 }
 
 AP_PiccoloCAN *AP_PiccoloCAN::get_pcan(uint8_t driver_index)
 {
     if (driver_index >= AP::can().get_num_drivers() ||
-        AP::can().get_driver_type(driver_index) != AP_CANManager::Driver_Type_PiccoloCAN) {
+        AP::can().get_driver_type(driver_index) != AP_CAN::Protocol::PiccoloCAN) {
         return nullptr;
     }
 
@@ -127,51 +119,41 @@ AP_PiccoloCAN *AP_PiccoloCAN::get_pcan(uint8_t driver_index)
 
 bool AP_PiccoloCAN::add_interface(AP_HAL::CANIface* can_iface) {
     if (_can_iface != nullptr) {
-        debug_can(AP_CANManager::LOG_ERROR, "PiccoloCAN: Multiple Interface not supported\n\r");
         return false;
     }
 
     _can_iface = can_iface;
 
     if (_can_iface == nullptr) {
-        debug_can(AP_CANManager::LOG_ERROR, "PiccoloCAN: CAN driver not found\n\r");
         return false;
     }
 
     if (!_can_iface->is_initialized()) {
-        debug_can(AP_CANManager::LOG_ERROR, "PiccoloCAN: Driver not initialized\n\r");
         return false;
     }
 
-    if (!_can_iface->set_event_handle(&_event_handle)) {
-        debug_can(AP_CANManager::LOG_ERROR, "PiccoloCAN: Cannot add event handle\n\r");
+    if (!_can_iface->set_event_handle(&sem_handle)) {
         return false;
     }
     return true;
 }
 
 // initialize PiccoloCAN bus
-void AP_PiccoloCAN::init(uint8_t driver_index, bool enable_filters)
+void AP_PiccoloCAN::init(uint8_t driver_index)
 {
     _driver_index = driver_index;
 
-    debug_can(AP_CANManager::LOG_DEBUG, "PiccoloCAN: starting init\n\r");
-
     if (_initialized) {
-        debug_can(AP_CANManager::LOG_ERROR, "PiccoloCAN: already initialized\n\r");
         return;
     }
     // start calls to loop in separate thread
     if (!hal.scheduler->thread_create(FUNCTOR_BIND_MEMBER(&AP_PiccoloCAN::loop, void), _thread_name, 4096, AP_HAL::Scheduler::PRIORITY_MAIN, 1)) {
-        debug_can(AP_CANManager::LOG_ERROR, "PiccoloCAN: couldn't create thread\n\r");
         return;
     }
 
     _initialized = true;
 
     snprintf(_thread_name, sizeof(_thread_name), "PiccoloCAN_%u", driver_index);
-
-    debug_can(AP_CANManager::LOG_DEBUG, "PiccoloCAN: init done\n\r");
 }
 
 // loop to send output to CAN devices in background thread
@@ -193,7 +175,6 @@ void AP_PiccoloCAN::loop()
     while (true) {
 
         if (!_initialized) {
-            debug_can(AP_CANManager::LOG_ERROR, "PiccoloCAN: not initialized\n\r");
             hal.scheduler->delay_microseconds(10000);
             continue;
         }
@@ -212,7 +193,6 @@ void AP_PiccoloCAN::loop()
 
         uint16_t ecuCmdRateMs = 1000 / _ecu_hz;
 #endif
-        uint64_t timeout = AP_HAL::micros64() + 250ULL;
 
         // 1ms loop delay
         hal.scheduler->delay_microseconds(1000);
@@ -238,7 +218,7 @@ void AP_PiccoloCAN::loop()
 #endif
 
         // Look for any message responses on the CAN bus
-        while (read_frame(rxFrame, timeout)) {
+        while (read_frame(rxFrame, 0)) {
 
             // Extract group and device ID values from the frame identifier
             frame_id_group = (rxFrame.id >> 24) & 0x1F;
@@ -249,20 +229,16 @@ void AP_PiccoloCAN::loop()
                 continue;
             }
 
-            switch (MessageGroup(frame_id_group)) {
+            switch (PiccoloCAN_MessageGroup(frame_id_group)) {
             // ESC messages exist in the ACTUATOR group
-            case MessageGroup::ACTUATOR:
+            case PiccoloCAN_MessageGroup::ACTUATOR:
 
-                switch (ActuatorType(frame_id_device)) {
-                case ActuatorType::SERVO:
-                    if (handle_servo_message(rxFrame)) {
-                        // Returns true if the message was successfully decoded
-                    }
+                switch (PiccoloCAN_DeviceType(frame_id_device)) {
+                case PiccoloCAN_DeviceType::SERVO:
+                    handle_servo_message(rxFrame);
                     break;
-                case ActuatorType::ESC:
-                    if (handle_esc_message(rxFrame)) {
-                        // Returns true if the message was successfully decoded
-                    }
+                case PiccoloCAN_DeviceType::ESC:
+                    handle_esc_message(rxFrame);
                     break;
                 default:
                     // Unknown actuator type
@@ -270,12 +246,13 @@ void AP_PiccoloCAN::loop()
                 }
 
                 break;
-            case MessageGroup::ECU_OUT:
+            case PiccoloCAN_MessageGroup::ECU_OUT:
             #if AP_EFI_CURRAWONG_ECU_ENABLED
-                if (handle_ecu_message(rxFrame)) {
-                    // Returns true if the message was successfully decoded
-                }
+                handle_ecu_message(rxFrame);
             #endif
+                break;
+            case PiccoloCAN_MessageGroup::BATTERY:
+                handle_cortex_message(rxFrame);
                 break;
             default:
                 break;
@@ -285,35 +262,34 @@ void AP_PiccoloCAN::loop()
 }
 
 // write frame on CAN bus, returns true on success
-bool AP_PiccoloCAN::write_frame(AP_HAL::CANFrame &out_frame, uint64_t timeout)
+bool AP_PiccoloCAN::write_frame(AP_HAL::CANFrame &out_frame, uint32_t timeout_us)
 {
     if (!_initialized) {
-        debug_can(AP_CANManager::LOG_ERROR, "PiccoloCAN: Driver not initialized for write_frame\n\r");
         return false;
     }
 
     bool read_select = false;
     bool write_select = true;
-    
-    bool ret =  _can_iface->select(read_select, write_select, &out_frame, timeout);
+    const uint64_t deadline_us = AP_HAL::micros64() + timeout_us;
+    bool ret =  _can_iface->select(read_select, write_select, &out_frame, deadline_us);
 
     if (!ret || !write_select) {
         return false;
     }
 
-    return (_can_iface->send(out_frame, timeout, AP_HAL::CANIface::AbortOnError) == 1);
+    return (_can_iface->send(out_frame, deadline_us, AP_HAL::CANIface::AbortOnError) == 1);
 }
 
 // read frame on CAN bus, returns true on succses
-bool AP_PiccoloCAN::read_frame(AP_HAL::CANFrame &recv_frame, uint64_t timeout)
+bool AP_PiccoloCAN::read_frame(AP_HAL::CANFrame &recv_frame, uint32_t timeout_us)
 {
     if (!_initialized) {
-        debug_can(AP_CANManager::LOG_ERROR, "PiccoloCAN: Driver not initialized for read_frame\n\r");
         return false;
     }
+
     bool read_select = true;
     bool write_select = false;
-    bool ret = _can_iface->select(read_select, write_select, nullptr, timeout);
+    bool ret = _can_iface->select(read_select, write_select, nullptr, AP_HAL::micros64() + timeout_us);
 
     if (!ret || !read_select) {
         // No frame available
@@ -329,8 +305,6 @@ bool AP_PiccoloCAN::read_frame(AP_HAL::CANFrame &recv_frame, uint64_t timeout)
 // called from SRV_Channels
 void AP_PiccoloCAN::update()
 {
-    uint64_t timestamp = AP_HAL::micros64();
-
     /* Read out the servo commands from the channel mixer */
     for (uint8_t ii = 0; ii < PICCOLO_CAN_MAX_NUM_SERVO; ii++) {
 
@@ -338,11 +312,11 @@ void AP_PiccoloCAN::update()
 
             uint16_t output = 0;
 
-            SRV_Channel::Aux_servo_function_t function = SRV_Channels::channel_function(ii);
+            SRV_Channel::Function function = SRV_Channels::channel_function(ii);
 
             if (SRV_Channels::get_output_pwm(function, output)) {
-                _servo_info[ii].command = output;
-                _servo_info[ii].newCommand = true;
+                _servos[ii].command = output;
+                _servos[ii].newCommand = true;
             }
         }
     }
@@ -354,12 +328,11 @@ void AP_PiccoloCAN::update()
 
             uint16_t output = 0;
             
-            SRV_Channel::Aux_servo_function_t motor_function = SRV_Channels::get_motor_function(ii);
+            SRV_Channel::Function motor_function = SRV_Channels::get_motor_function(ii);
 
             if (SRV_Channels::get_output_pwm(motor_function, output)) {
-
-                _esc_info[ii].command = output;
-                _esc_info[ii].newCommand = true;
+                _escs[ii].command = output;
+                _escs[ii].newCommand = true;
             }
         }
     }
@@ -371,113 +344,44 @@ void AP_PiccoloCAN::update()
     }
 #endif // AP_EFI_CURRAWONG_ECU_ENABLED
 
-    AP_Logger *logger = AP_Logger::get_singleton();
-
-    // Push received telemetry data into the logging system
-    if (logger && logger->logging_enabled()) {
-
-        WITH_SEMAPHORE(_telem_sem);
-
+#if AP_SERVO_TELEM_ENABLED
+    AP_Servo_Telem *servo_telem = AP_Servo_Telem::get_singleton();
+    if (servo_telem != nullptr) {
         for (uint8_t ii = 0; ii < PICCOLO_CAN_MAX_NUM_SERVO; ii++) {
-            CBSServo_Info_t &servo = _servo_info[ii];
-
+            AP_PiccoloCAN_Servo &servo = _servos[ii];
             if (servo.newTelemetry) {
                 union {
                     Servo_ErrorBits_t ebits;
                     uint8_t errors;
                 } err;
-                err.ebits = servo.statusA.errors;
-                logger->Write_ServoStatus(
-                    timestamp,
-                    ii,
-                    (float) servo.statusA.position,         // Servo position (represented in microsecond units)
-                    (float) servo.statusB.current * 0.01f, // Servo force (actually servo current, 0.01A per bit)
-                    (float) servo.statusB.speed,            // Servo speed (degrees per second)
-                    (uint8_t) abs(servo.statusB.dutyCycle),  // Servo duty cycle (absolute value as it can be +/- 100%)
-                    servo.statusA.command,
-                    servo.statusB.voltage*0.01,
-                    servo.statusB.current*0.01,
-                    servo.statusB.temperature,
-                    servo.statusB.temperature,
-                    err.errors
-                );
+                err.ebits = servo.status.statusA.errors;
+
+                const AP_Servo_Telem::TelemetryData telem_data {
+                    .command_position = servo.commandedPosition(),
+                    .measured_position = servo.position(),
+                    .speed = servo.speed(),
+                    .voltage = servo.voltage(),
+                    .current = servo.current(),
+                    .duty_cycle = servo.dutyCycle(),
+                    .motor_temperature_cdeg = int16_t(servo.temperature() * 100),
+                    .status_flags = err.errors,
+                    .present_types = AP_Servo_Telem::TelemetryData::Types::COMMANDED_POSITION |
+                                     AP_Servo_Telem::TelemetryData::Types::MEASURED_POSITION |
+                                     AP_Servo_Telem::TelemetryData::Types::SPEED |
+                                     AP_Servo_Telem::TelemetryData::Types::VOLTAGE |
+                                     AP_Servo_Telem::TelemetryData::Types::CURRENT |
+                                     AP_Servo_Telem::TelemetryData::Types::DUTY_CYCLE |
+                                     AP_Servo_Telem::TelemetryData::Types::MOTOR_TEMP |
+                                     AP_Servo_Telem::TelemetryData::Types::STATUS
+                };
+
+                servo_telem->update_telem_data(ii, telem_data);
 
                 servo.newTelemetry = false;
             }
         }
     }
-}
-
-// send ESC telemetry messages over MAVLink
-void AP_PiccoloCAN::send_esc_telemetry_mavlink(uint8_t mav_chan)
-{
-    // Arrays to store ESC telemetry data
-    uint8_t temperature[4] {};
-    uint16_t voltage[4] {};
-    uint16_t rpm[4] {};
-    uint16_t count[4] {};
-    uint16_t current[4] {};
-    uint16_t totalcurrent[4] {};
-
-    bool dataAvailable = false;
-
-    uint8_t idx = 0;
-
-    WITH_SEMAPHORE(_telem_sem);
-
-    for (uint8_t ii = 0; ii < PICCOLO_CAN_MAX_NUM_ESC; ii++) {
-
-        // Calculate index within storage array
-        idx = (ii % 4);
-
-        VelocityESC_Info_t &esc = _esc_info[idx];
-
-        // Has the ESC been heard from recently?
-        if (is_esc_present(ii)) {
-            dataAvailable = true;
-
-            // Provide the maximum ESC temperature in the telemetry stream
-            temperature[idx] = MAX(esc.fetTemperature, esc.escTemperature);
-            voltage[idx] = esc.voltage;
-            current[idx] = esc.current;
-            totalcurrent[idx] = 0;
-            rpm[idx] = esc.rpm;
-            count[idx] = 0;
-        } else {
-            temperature[idx] = 0;
-            voltage[idx] = 0;
-            current[idx] = 0;
-            totalcurrent[idx] = 0;
-            rpm[idx] = 0;
-            count[idx] = 0;
-        }
-
-        // Send ESC telemetry in groups of 4
-        if ((ii % 4) == 3) {
-
-            if (dataAvailable) {
-                if (!HAVE_PAYLOAD_SPACE((mavlink_channel_t) mav_chan, ESC_TELEMETRY_1_TO_4)) {
-                    continue;
-                }
-
-                switch (ii) {
-                case 3:
-                    mavlink_msg_esc_telemetry_1_to_4_send((mavlink_channel_t) mav_chan, temperature, voltage, current, totalcurrent, rpm, count);
-                    break;
-                case 7:
-                    mavlink_msg_esc_telemetry_5_to_8_send((mavlink_channel_t) mav_chan, temperature, voltage, current, totalcurrent, rpm, count);
-                    break;
-                case 11:
-                    mavlink_msg_esc_telemetry_9_to_12_send((mavlink_channel_t) mav_chan, temperature, voltage, current, totalcurrent, rpm, count);
-                    break;
-                default:
-                    break;
-                }
-            }
-
-            dataAvailable = false;
-        }
-    }
+#endif
 }
 
 
@@ -485,8 +389,6 @@ void AP_PiccoloCAN::send_esc_telemetry_mavlink(uint8_t mav_chan)
 void AP_PiccoloCAN::send_servo_messages(void)
 {
     AP_HAL::CANFrame txFrame {};
-
-    uint64_t timeout = AP_HAL::micros64() + 1000ULL;
 
     // No servos are selected? Don't send anything!
     if (_srv_bm == 0x00) {
@@ -522,12 +424,12 @@ void AP_PiccoloCAN::send_servo_messages(void)
                 // Servo is not enabled
                 encodeServo_EnablePacket(&txFrame);
                 txFrame.id |= (idx + 1);
-                write_frame(txFrame, timeout);
-            } else if (_servo_info[idx].newCommand) {
+                write_frame(txFrame, 1000);
+            } else if (_servos[idx].newCommand) {
                 // A new command is provided
                 send_cmd = true;
-                cmd[jj] = _servo_info[idx].command;
-                _servo_info[idx].newCommand = false;
+                cmd[jj] = _servos[idx].command;
+                _servos[idx].newCommand = false;
             }
         }
 
@@ -544,7 +446,7 @@ void AP_PiccoloCAN::send_servo_messages(void)
             // Broadcast the command to all servos
             txFrame.id |= 0xFF;
 
-            write_frame(txFrame, timeout);
+            write_frame(txFrame, 1000);
         }
     }
 }
@@ -554,8 +456,6 @@ void AP_PiccoloCAN::send_servo_messages(void)
 void AP_PiccoloCAN::send_esc_messages(void)
 {
     AP_HAL::CANFrame txFrame {};
-
-    uint64_t timeout = AP_HAL::micros64() + 1000ULL;
 
     // No ESCs are selected? Don't send anything
     if (_esc_bm == 0x00) {
@@ -592,12 +492,12 @@ void AP_PiccoloCAN::send_esc_messages(void)
                 if (is_esc_present(idx) && !is_esc_enabled(idx)) {
                     encodeESC_EnablePacket(&txFrame);
                     txFrame.id |= (idx + 1);
-                    write_frame(txFrame, timeout);
+                    write_frame(txFrame, 1000);
                 }
-                else if (_esc_info[idx].newCommand) {
+                else if (_escs[idx].newCommand) {
                     send_cmd = true;
-                    cmd[jj] = _esc_info[idx].command;
-                    _esc_info[idx].newCommand = false;
+                    cmd[jj] = _escs[idx].command;
+                    _escs[idx].newCommand = false;
                 } else {
                     // A command of 0x7FFF is 'out of range' and will be ignored by the corresponding ESC
                     cmd[jj] = 0x7FFF;
@@ -617,7 +517,7 @@ void AP_PiccoloCAN::send_esc_messages(void)
                 // Broadcast the command to all ESCs
                 txFrame.id |= 0xFF;
 
-                write_frame(txFrame, timeout);
+                write_frame(txFrame, 1000);
             }
         }
 
@@ -630,7 +530,7 @@ void AP_PiccoloCAN::send_esc_messages(void)
         // Set the ESC address to the broadcast ID (0xFF)
         txFrame.id |= 0xFF;
 
-        write_frame(txFrame, timeout);
+        write_frame(txFrame, 1000);
     }
 }
 
@@ -638,8 +538,6 @@ void AP_PiccoloCAN::send_esc_messages(void)
 // interpret a servo message received over CAN
 bool AP_PiccoloCAN::handle_servo_message(AP_HAL::CANFrame &frame)
 {
-    uint64_t timestamp = AP_HAL::micros64();
-
     // The servo address is the lower byte of the frame ID
     uint8_t addr = frame.id & 0xFF;
 
@@ -656,44 +554,14 @@ bool AP_PiccoloCAN::handle_servo_message(AP_HAL::CANFrame &frame)
         return false;
     }
 
-    CBSServo_Info_t &servo = _servo_info[addr];
-
-    bool result = true;
-
-    // Throw the incoming packet against each decoding routine
-    if (decodeServo_StatusAPacketStructure(&frame, &servo.statusA)) {
-        servo.newTelemetry = true;
-    } else if (decodeServo_StatusBPacketStructure(&frame, &servo.statusB)) {
-        servo.newTelemetry = true;
-    } else if (decodeServo_FirmwarePacketStructure(&frame, &servo.firmware)) {
-        // TODO
-    } else if (decodeServo_AddressPacketStructure(&frame, &servo.address)) {
-        // TODO
-    } else if (decodeServo_SettingsInfoPacketStructure(&frame, &servo.settings)) {
-        // TODO
-    } else if (decodeServo_TelemetryConfigPacketStructure(&frame, &servo.telemetry)) {
-    } else {
-        // Incoming frame did not match any of the packet decoding routines
-        result = false;
-    }
-
-    if (result) {
-        // Reset the rx timestamp
-        servo.last_rx_msg_timestamp = timestamp;
-    }
-
-    return result;
+    // Pass the CAN frame off to the specific servo
+    return _servos[addr].handle_can_frame(frame);
 }
 
 
 // interpret an ESC message received over CAN
 bool AP_PiccoloCAN::handle_esc_message(AP_HAL::CANFrame &frame)
 {
-    bool result = true;
-
-#if HAL_WITH_ESC_TELEM
-    uint64_t timestamp = AP_HAL::micros64();
-
     // The ESC address is the lower byte of the frame ID
     uint8_t addr = frame.id & 0xFF;
 
@@ -710,98 +578,13 @@ bool AP_PiccoloCAN::handle_esc_message(AP_HAL::CANFrame &frame)
         return false;
     }
 
-    VelocityESC_Info_t &esc = _esc_info[addr];
-
-    /*
-     * The STATUS_A packet has slight variations between Gen-1 and Gen-2 ESCs.
-     * We can differentiate between the different versions,
-     * and coerce the "legacy" values into the modern values
-     * Legacy STATUS_A packet variables
-     */
-    ESC_LegacyStatusBits_t legacyStatus;
-    ESC_LegacyWarningBits_t legacyWarnings;
-    ESC_LegacyErrorBits_t legacyErrors;
-
-    // Throw the packet against each decoding routine
-    if (decodeESC_StatusAPacket(&frame, &esc.mode, &esc.status, &esc.setpoint, &esc.rpm)) {
-        esc.newTelemetry = true;
-        update_rpm(addr, esc.rpm);
-    } else if (decodeESC_LegacyStatusAPacket(&frame, &esc.mode, &legacyStatus, &legacyWarnings, &legacyErrors, &esc.setpoint, &esc.rpm)) {
-        // The status / warning / error bits need to be converted to modern values
-        // Note: Not *all* of the modern status bits are available in the Gen-1 packet
-        esc.status.hwInhibit = legacyStatus.hwInhibit;
-        esc.status.swInhibit = legacyStatus.swInhibit;
-        esc.status.afwEnabled = legacyStatus.afwEnabled;
-        esc.status.direction = legacyStatus.timeout;
-        esc.status.timeout = legacyStatus.timeout;
-        esc.status.starting = legacyStatus.starting;
-        esc.status.commandSource = legacyStatus.commandSource;
-        esc.status.running = legacyStatus.running;
-
-        // Copy the legacy warning information across
-        esc.warnings.overspeed = legacyWarnings.overspeed;
-        esc.warnings.overcurrent = legacyWarnings.overcurrent;
-        esc.warnings.escTemperature = legacyWarnings.escTemperature;
-        esc.warnings.motorTemperature = legacyWarnings.motorTemperature;
-        esc.warnings.undervoltage = legacyWarnings.undervoltage;
-        esc.warnings.overvoltage = legacyWarnings.overvoltage;
-        esc.warnings.invalidPWMsignal = legacyWarnings.invalidPWMsignal;
-        esc.warnings.settingsChecksum = legacyErrors.settingsChecksum;
-
-        // There are no common error bits between the Gen-1 and Gen-2 ICD
-    } else if (decodeESC_StatusBPacket(&frame, &esc.voltage, &esc.current, &esc.dutyCycle, &esc.escTemperature, &esc.motorTemperature)) {
-        
-        AP_ESC_Telem_Backend::TelemetryData telem {};
-
-        telem.voltage = float(esc.voltage) * 0.1f;
-        telem.current = float(esc.current) * 0.1f;
-        telem.motor_temp_cdeg = int16_t(esc.motorTemperature * 100);
-
-        update_telem_data(addr, telem,
-            AP_ESC_Telem_Backend::TelemetryType::CURRENT
-                | AP_ESC_Telem_Backend::TelemetryType::VOLTAGE
-                | AP_ESC_Telem_Backend::TelemetryType::MOTOR_TEMPERATURE);
-
-        esc.newTelemetry = true;
-    } else if (decodeESC_StatusCPacket(&frame, &esc.fetTemperature, &esc.pwmFrequency, &esc.timingAdvance)) {
-
-        // Use the higher reported value of 'escTemperature' and 'fetTemperature'
-        const int16_t escTemp = MAX(esc.fetTemperature, esc.escTemperature);
-
-        AP_ESC_Telem_Backend::TelemetryData telem {};
-
-        telem.temperature_cdeg = int16_t(escTemp * 100);
-        
-        update_telem_data(addr, telem, AP_ESC_Telem_Backend::TelemetryType::TEMPERATURE);
-
-        esc.newTelemetry = true;
-    } else if (decodeESC_WarningErrorStatusPacket(&frame, &esc.warnings, &esc.errors)) {
-        esc.newTelemetry = true;
-    } else if (decodeESC_FirmwarePacketStructure(&frame, &esc.firmware)) {
-        // TODO
-    } else if (decodeESC_AddressPacketStructure(&frame, &esc.address)) {
-        // TODO
-    } else if (decodeESC_EEPROMSettingsPacketStructure(&frame, &esc.eeprom)) {
-        // TODO
-    } else {
-        result = false;
-    }
-
-    if (result) {
-        // Reset the Rx timestamp
-        esc.last_rx_msg_timestamp = timestamp;
-    }
-#endif // HAL_WITH_ESC_TELEM
-
-    return result;
+    return _escs[addr].handle_can_frame(frame);
 }
 
 #if AP_EFI_CURRAWONG_ECU_ENABLED
 void AP_PiccoloCAN::send_ecu_messages(void)
 {
     AP_HAL::CANFrame txFrame {};
-
-    const uint64_t timeout = AP_HAL::micros64() + 1000ULL;
 
     // No ECU node id set, don't send anything
     if (_ecu_id == 0) {
@@ -814,7 +597,7 @@ void AP_PiccoloCAN::send_ecu_messages(void)
 
         _ecu_info.newCommand = false;
 
-        write_frame(txFrame, timeout);
+        write_frame(txFrame, 1000);
     }
 }
 
@@ -829,6 +612,22 @@ bool AP_PiccoloCAN::handle_ecu_message(AP_HAL::CANFrame &frame)
 }
 #endif // AP_EFI_CURRAWONG_ECU_ENABLED
 
+
+bool AP_PiccoloCAN::handle_cortex_message(AP_HAL::CANFrame &frame)
+{
+#if AP_GENERATOR_CORTEX_ENABLED
+    // Get the generator instance
+    AP_Generator_Cortex* gen = AP_Generator_Cortex::get_instance();
+
+    if (gen != nullptr) {
+        return gen->handle_message(frame, *this);
+    }
+#endif // AP_GENERATOR_CORTEX_ENABLED
+
+    return false;
+}
+
+
 /**
  * Check if a given servo channel is "active" (has been configured for Piccolo control output)
  */
@@ -839,7 +638,7 @@ bool AP_PiccoloCAN::is_servo_channel_active(uint8_t chan)
         return false;
     }
 
-    SRV_Channel::Aux_servo_function_t function = SRV_Channels::channel_function(chan);
+    SRV_Channel::Function function = SRV_Channels::channel_function(chan);
 
     // Ignore if the servo channel does not have a function assigned
     if (function <= SRV_Channel::k_none) {
@@ -866,7 +665,7 @@ bool AP_PiccoloCAN::is_esc_channel_active(uint8_t chan)
     }
 
     // Check if a motor function is assigned for this motor channel
-    SRV_Channel::Aux_servo_function_t motor_function = SRV_Channels::get_motor_function(chan);
+    SRV_Channel::Function motor_function = SRV_Channels::get_motor_function(chan);
 
     if (SRV_Channels::function_assigned(motor_function)) {
         return true;
@@ -879,56 +678,26 @@ bool AP_PiccoloCAN::is_esc_channel_active(uint8_t chan)
 /**
  * Determine if a servo is present on the CAN bus (has telemetry data been received)
  */
-bool AP_PiccoloCAN::is_servo_present(uint8_t chan, uint64_t timeout_ms)
+bool AP_PiccoloCAN::is_servo_present(uint8_t chan, uint32_t timeout_us)
 {
     if (chan >= PICCOLO_CAN_MAX_NUM_SERVO) {
         return false;
     }
 
-    CBSServo_Info_t &servo = _servo_info[chan];
-
-    // No messages received from this servo
-    if (servo.last_rx_msg_timestamp == 0) {
-        return false;
-    }
-
-    uint64_t now = AP_HAL::micros64();
-
-    uint64_t timeout_us = timeout_ms * 1000ULL;
-
-    if (now > (servo.last_rx_msg_timestamp + timeout_us)) {
-        return false;
-    }
-
-    return true;
+    return _servos[chan].is_connected(timeout_us);
 }
 
 
 /**
  * Determine if an ESC is present on the CAN bus (has telemetry data been received)
  */
-bool AP_PiccoloCAN::is_esc_present(uint8_t chan, uint64_t timeout_ms)
+bool AP_PiccoloCAN::is_esc_present(uint8_t chan, uint32_t timeout_us)
 {
     if (chan >= PICCOLO_CAN_MAX_NUM_ESC) {
         return false;
     }
 
-    VelocityESC_Info_t &esc = _esc_info[chan];
-
-    // No messages received from this ESC
-    if (esc.last_rx_msg_timestamp == 0) {
-        return false;
-    }
-
-    uint64_t now = AP_HAL::micros64();
-
-    uint64_t timeout_us = timeout_ms * 1000ULL;
-
-    if (now > (esc.last_rx_msg_timestamp + timeout_us)) {
-        return false;
-    }
-
-    return true;
+    return _escs[chan].is_connected(timeout_us);
 }
 
 
@@ -946,9 +715,7 @@ bool AP_PiccoloCAN::is_servo_enabled(uint8_t chan)
         return false;
     }
 
-    CBSServo_Info_t &servo = _servo_info[chan];
-
-    return servo.statusA.status.enabled;
+    return _servos[chan].is_enabled();
 }
 
 
@@ -966,15 +733,7 @@ bool AP_PiccoloCAN::is_esc_enabled(uint8_t chan)
         return false;
     }
 
-    VelocityESC_Info_t &esc = _esc_info[chan];
-
-    if (esc.status.hwInhibit || esc.status.swInhibit) {
-        return false;
-    }
-
-    // ESC is present, and enabled
-    return true;
-
+    return _escs[chan].is_enabled();
 }
 
 
@@ -1003,9 +762,7 @@ bool AP_PiccoloCAN::pre_arm_check(char* reason, uint8_t reason_len)
                 return false;
             }
 
-            VelocityESC_Info_t &esc = _esc_info[ii];
-
-            if (esc.status.hwInhibit) {
+            if (_escs[ii].is_hw_inhibited()) {
                 snprintf(reason, reason_len, "ESC %u is hardware inhibited", (ii + 1));
                 return false;
             }
@@ -1015,208 +772,5 @@ bool AP_PiccoloCAN::pre_arm_check(char* reason, uint8_t reason_len)
     return true;
 }
 
-/* Piccolo Glue Logic
- * The following functions are required by the auto-generated protogen code.
- */
 
-//! \return the packet data pointer from the packet
-uint8_t* getESCVelocityPacketData(void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    return (uint8_t*) frame->data;
-}
-
-//! \return the packet data pointer from the packet, const
-const uint8_t* getESCVelocityPacketDataConst(const void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    return (const uint8_t*) frame->data;
-}
-
-//! Complete a packet after the data have been encoded
-void finishESCVelocityPacket(void* pkt, int size, uint32_t packetID)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    if (size > AP_HAL::CANFrame::MaxDataLen) {
-        size = AP_HAL::CANFrame::MaxDataLen;
-    }
-
-    frame->dlc = size;
-
-    /* Encode the CAN ID
-     * 0x07mm20dd
-     * - 07 = ACTUATOR group ID
-     * - mm = Message ID
-     * - 20 = ESC actuator type
-     * - dd = Device ID
-     *
-     * Note: The Device ID (lower 8 bits of the frame ID) will have to be inserted later
-     */
-
-    uint32_t id = (((uint8_t) AP_PiccoloCAN::MessageGroup::ACTUATOR) << 24) |       // CAN Group ID
-                  ((packetID & 0xFF) << 16) |                                       // Message ID
-                  (((uint8_t) AP_PiccoloCAN::ActuatorType::ESC) << 8);              // Actuator type
-
-    // Extended frame format
-    id |= AP_HAL::CANFrame::FlagEFF;
-
-    frame->id = id;
-}
-
-//! \return the size of a packet from the packet header
-int getESCVelocityPacketSize(const void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    return (int) frame->dlc;
-}
-
-//! \return the ID of a packet from the packet header
-uint32_t getESCVelocityPacketID(const void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    // Extract the message ID field from the 29-bit ID
-    return (uint32_t) ((frame->id >> 16) & 0xFF);
-}
-
-/* Piccolo Glue Logic
- * The following functions are required by the auto-generated protogen code.
- */
-
-
-//! \return the packet data pointer from the packet
-uint8_t* getServoPacketData(void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    return (uint8_t*) frame->data;
-}
-
-//! \return the packet data pointer from the packet, const
-const uint8_t* getServoPacketDataConst(const void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    return (const uint8_t*) frame->data;
-}
-
-//! Complete a packet after the data have been encoded
-void finishServoPacket(void* pkt, int size, uint32_t packetID)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    if (size > AP_HAL::CANFrame::MaxDataLen) {
-        size = AP_HAL::CANFrame::MaxDataLen;
-    }
-
-    frame->dlc = size;
-
-    /* Encode the CAN ID
-     * 0x07mm20dd
-     * - 07 = ACTUATOR group ID
-     * - mm = Message ID
-     * - 00 = Servo actuator type
-     * - dd = Device ID
-     *
-     * Note: The Device ID (lower 8 bits of the frame ID) will have to be inserted later
-     */
-
-    uint32_t id = (((uint8_t) AP_PiccoloCAN::MessageGroup::ACTUATOR) << 24) |       // CAN Group ID
-                  ((packetID & 0xFF) << 16) |                                       // Message ID
-                  (((uint8_t) AP_PiccoloCAN::ActuatorType::SERVO) << 8);            // Actuator type
-
-    // Extended frame format
-    id |= AP_HAL::CANFrame::FlagEFF;
-
-    frame->id = id;
-}
-
-//! \return the size of a packet from the packet header
-int getServoPacketSize(const void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    return (int) frame->dlc;
-}
-
-//! \return the ID of a packet from the packet header
-uint32_t getServoPacketID(const void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    // Extract the message ID field from the 29-bit ID
-    return (uint32_t) ((frame->id >> 16) & 0xFF);
-}
-
-/* Piccolo Glue Logic
- * The following functions are required by the auto-generated protogen code.
- */
-
-
-//! \return the packet data pointer from the packet
-uint8_t* getECUPacketData(void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    return (uint8_t*) frame->data;
-}
-
-//! \return the packet data pointer from the packet, const
-const uint8_t* getECUPacketDataConst(const void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    return (const uint8_t*) frame->data;
-}
-
-//! Complete a packet after the data have been encoded
-void finishECUPacket(void* pkt, int size, uint32_t packetID)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    if (size > AP_HAL::CANFrame::MaxDataLen) {
-        size = AP_HAL::CANFrame::MaxDataLen;
-    }
-
-    frame->dlc = size;
-
-    /* Encode the CAN ID
-     * 0x09mmdddd
-     * - 07 = ECU_IN (to and ECU) group ID
-     * - mm = Message ID
-     * - dd = Device ID
-     *
-     * Note: The Device ID (lower 16 bits of the frame ID) will have to be inserted later
-     */
-
-    uint32_t id = (((uint8_t) AP_PiccoloCAN::MessageGroup::ECU_IN) << 24) |       // CAN Group ID
-                  ((packetID & 0xFF) << 16);                                       // Message ID
-
-    // Extended frame format
-    id |= AP_HAL::CANFrame::FlagEFF;
-
-    frame->id = id;
-}
-
-//! \return the size of a packet from the packet header
-int getECUPacketSize(const void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    return (int) frame->dlc;
-}
-
-//! \return the ID of a packet from the packet header
-uint32_t getECUPacketID(const void* pkt)
-{
-    AP_HAL::CANFrame* frame = (AP_HAL::CANFrame*) pkt;
-
-    // Extract the message ID field from the 29-bit ID
-    return (uint32_t) ((frame->id >> 16) & 0xFF);
-}
-
-#endif // HAL_PICCOLO_CAN_ENABLE
+#endif // AP_PICCOLOCAN_ENABLED

@@ -55,8 +55,9 @@
 #endif
 #include <AP_CheckFirmware/AP_CheckFirmware.h>
 
-// #pragma GCC optimize("O0")
-
+#define FORCE_VERSION_H_INCLUDE
+#include "ap_version.h"
+#undef FORCE_VERSION_H_INCLUDE
 
 // bootloader flash update protocol.
 //
@@ -106,6 +107,7 @@
 #define PROTO_GET_CHIP				0x2c    // read chip version (MCU IDCODE)
 #define PROTO_SET_DELAY				0x2d    // set minimum boot delay
 #define PROTO_GET_CHIP_DES			0x2e    // read chip version In ASCII
+#define PROTO_GET_VERSION			0x2f    // read version
 #define PROTO_BOOT					0x30    // boot the application
 #define PROTO_DEBUG					0x31    // emit debug information - format not defined
 #define PROTO_SET_BAUD				0x33    // baud rate on uart
@@ -163,7 +165,7 @@ extern AP_FlashIface_JEDEC ext_flash;
 /*
   1ms timer tick callback
  */
-static void sys_tick_handler(void *ctx)
+static void sys_tick_handler(virtual_timer_t* vt, void *ctx)
 {
     chSysLockFromISR();
     chVTSetI(&systick_vt, chTimeMS2I(1), sys_tick_handler, nullptr);
@@ -238,6 +240,10 @@ do_jump(uint32_t stacktop, uint32_t entrypoint)
 
 #ifndef APP_START_ADDRESS
 #define APP_START_ADDRESS (FLASH_LOAD_ADDRESS + (FLASH_BOOTLOADER_LOAD_KB + APP_START_OFFSET_KB)*1024U)
+#endif
+
+#if !defined(STM32_OTG2_IS_OTG1)
+#define STM32_OTG2_IS_OTG1 0
 #endif
 
 void
@@ -316,12 +322,17 @@ jump_to_app()
 #elif defined(STM32L4)
     rccDisableAPB1R1(~0);
     rccDisableAPB1R2(~0);
+#elif defined(STM32L4PLUS)
+    rccDisableAPB1R1(~0);
+    rccDisableAPB1R2(~0);
 #else
     rccDisableAPB1(~0);
 #endif
     rccDisableAPB2(~0);
-#if HAL_USE_SERIAL_USB == TRUE    
+#if HAL_USE_SERIAL_USB == TRUE
+#if !STM32_OTG2_IS_OTG1
     rccResetOTG_FS();
+#endif
 #if defined(rccResetOTG_HS)
     rccResetOTG_HS();
 #endif
@@ -345,7 +356,7 @@ exit:
 static void
 sync_response(void)
 {
-    uint8_t data[] = {
+    static const uint8_t data[] = {
         PROTO_INSYNC,	// "in sync"
         PROTO_OK	// "OK"
     };
@@ -356,7 +367,7 @@ sync_response(void)
 static void
 invalid_response(void)
 {
-    uint8_t data[] = {
+    static const uint8_t data[] = {
         PROTO_INSYNC,	// "in sync"
         PROTO_INVALID	// "invalid command"
     };
@@ -367,7 +378,7 @@ invalid_response(void)
 static void
 failure_response(void)
 {
-    uint8_t data[] = {
+    static const uint8_t data[] = {
         PROTO_INSYNC,	// "in sync"
         PROTO_FAILED	// "command failed"
     };
@@ -390,7 +401,7 @@ wait_for_eoc(unsigned timeout)
 static void
 cout_word(uint32_t val)
 {
-    cout((uint8_t *)&val, 4);
+    cout((uint8_t *)&val, sizeof(uint32_t));
 }
 
 #define TEST_FLASH 0
@@ -413,23 +424,23 @@ static void test_flash()
             }
             uint32_t num_writes = flash_func_sector_size(page) / sizeof(v);
             uprintf("page %u size %u addr=0x%08x v=0x%08x\n",
-                    page, flash_func_sector_size(page), addr, v[0]); delay(10);
+                    unsigned(page), unsigned(flash_func_sector_size(page)), unsigned(addr), unsigned(v[0])); delay(10);
             if (init_done) {
                 for (uint32_t j=0; j<flash_func_sector_size(page)/4; j++) {
                     uint32_t v1 = (page<<16) + (loop-1);
                     uint32_t v2 = flash_func_read_word(addr+j*4);
                     if (v2 != v1) {
-                        uprintf("read error at 0x%08x v=0x%08x v2=0x%08x\n", addr+j*4, v1, v2);
+                        uprintf("read error at 0x%08x v=0x%08x v2=0x%08x\n", unsigned(addr+j*4), unsigned(v1), unsigned(v2));
                         break;
                     }
                 }
             }
             if (!flash_func_erase_sector(page)) {
-                uprintf("erase of %u failed\n", page);
+                uprintf("erase of %u failed\n", unsigned(page));
             }
             for (uint32_t j=0; j<num_writes; j++) {
                 if (!flash_func_write_words(addr+j*sizeof(v), v, ARRAY_SIZE(v))) {
-                    uprintf("write failed at 0x%08x\n", addr+j*sizeof(v));
+                    uprintf("write failed at 0x%08x\n", unsigned(addr+j*sizeof(v)));
                     break;
                 }
             }
@@ -485,7 +496,7 @@ bootloader(unsigned timeout)
     }
 
     while (true) {
-        volatile int c;
+        int c;
         int arg;
         static union {
             uint8_t		c[256];
@@ -496,8 +507,16 @@ bootloader(unsigned timeout)
         led_off(LED_ACTIVITY);
 
         do {
-            /* if we have a timeout and the timer has expired, return now */
-            if (timeout && !timer[TIMER_BL_WAIT]) {
+            /* if we have a timeout and the timer has expired and serial forward is not busy, return now */
+#if defined(BOOTLOADER_FORWARD_OTG2_SERIAL)
+            bool ser_forward_active = update_otg2_serial_forward();
+#endif
+            if (timeout && !timer[TIMER_BL_WAIT]
+#if defined(BOOTLOADER_FORWARD_OTG2_SERIAL)
+            // do serial forward only when idle
+            && !ser_forward_active
+#endif
+            ) {
                 return;
             }
 
@@ -556,34 +575,31 @@ bootloader(unsigned timeout)
 
             switch (arg) {
             case PROTO_DEVICE_BL_REV: {
-                uint32_t bl_proto_rev = BL_PROTOCOL_VERSION;
-                cout((uint8_t *)&bl_proto_rev, sizeof(bl_proto_rev));
+                cout_word(BL_PROTOCOL_VERSION);
                 break;
             }
 
             case PROTO_DEVICE_BOARD_ID:
-                cout((uint8_t *)&board_info.board_type, sizeof(board_info.board_type));
+                cout_word(board_info.board_type);
                 break;
 
             case PROTO_DEVICE_BOARD_REV:
-                cout((uint8_t *)&board_info.board_rev, sizeof(board_info.board_rev));
+                cout_word(board_info.board_rev);
                 break;
 
             case PROTO_DEVICE_FW_SIZE:
-                cout((uint8_t *)&board_info.fw_size, sizeof(board_info.fw_size));
+                cout_word(board_info.fw_size);
                 break;
 
             case PROTO_DEVICE_VEC_AREA:
                 for (unsigned p = 7; p <= 10; p++) {
-                    uint32_t bytes = flash_func_read_word(p * 4);
-
-                    cout((uint8_t *)&bytes, sizeof(bytes));
+                    cout_word(flash_func_read_word(p * 4));
                 }
 
                 break;
 
             case PROTO_DEVICE_EXTF_SIZE:
-                cout((uint8_t *)&board_info.extf_size, sizeof(board_info.extf_size));
+                cout_word(board_info.extf_size);
                 break;
 
             default:
@@ -625,7 +641,7 @@ bootloader(unsigned timeout)
             led_set(LED_OFF);
 
             // erase all sectors
-            for (uint8_t i = 0; flash_func_sector_size(i) != 0; i++) {
+            for (uint16_t i = 0; flash_func_sector_size(i) != 0; i++) {
 #if defined(STM32F7) || defined(STM32H7)
                 if (!flash_func_erase_sector(i, c == PROTO_CHIP_FULL_ERASE)) {
 #else
@@ -1029,6 +1045,31 @@ bootloader(unsigned timeout)
             cout(buffer, len);
         }
         break;
+
+        // read the bootloader version (not to be confused with protocol revision)
+        //
+        // command:     GET_VERSION/EOC
+        // reply:     <length:4><buffer...>/INSYNC/OK
+#if HAL_PROGRAM_SIZE_LIMIT_KB > 1024
+        case PROTO_GET_VERSION: {
+            uint8_t buffer[MAX_VERSION_LENGTH];
+
+            // expect EOC
+            if (!wait_for_eoc(2)) {
+                goto cmd_bad;
+            }
+
+            uint32_t len = strlen(GIT_VERSION_EXTENDED);
+            if (len > MAX_VERSION_LENGTH) {
+                len = MAX_VERSION_LENGTH;
+            }
+            memcpy(buffer, GIT_VERSION_EXTENDED, len);
+
+            cout_word(len);
+            cout(buffer, len);
+        }
+        break;
+#endif
 
 #ifdef BOOT_DELAY_ADDRESS
 
