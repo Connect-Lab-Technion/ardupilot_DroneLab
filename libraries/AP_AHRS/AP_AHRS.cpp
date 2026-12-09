@@ -207,6 +207,10 @@ AP_AHRS::AP_AHRS(uint8_t flags) :
 // init sets up INS board orientation
 void AP_AHRS::init()
 {
+    // apply AHRS_ORIENTATION to the INS before any backend is initialised, so
+    // that DCM seeds its initial roll/pitch from the rotated accelerometer
+    update_orientation();
+
     // EKF1 is no longer supported - handle case where it is selected
     if (_ekf_type.get() == 1) {
         AP_BoardConfig::config_error("EKF1 not available");
