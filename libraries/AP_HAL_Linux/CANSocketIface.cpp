@@ -34,6 +34,7 @@
 
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/time.h>
 #include <net/if.h>
 #include <linux/can/raw.h>
 #include <cstring>
@@ -44,14 +45,6 @@
 extern const AP_HAL::HAL& hal;
 
 using namespace Linux;
-
-#if HAL_CANMANAGER_ENABLED
-#define Debug(fmt, args...) do { AP::can().log_text(AP_CANManager::LOG_DEBUG, "CANLinuxIface", fmt, ##args); } while (0)
-#else
-#define Debug(fmt, args...)
-#endif
-
-CANIface::CANSocketEventSource CANIface::evt_can_socket[HAL_NUM_CAN_IFACES];
 
 static can_frame makeSocketCanFrame(const AP_HAL::CANFrame& uavcan_frame)
 {
@@ -193,6 +186,9 @@ int16_t CANIface::receive(AP_HAL::CANFrame& out_frame, uint64_t& out_timestamp_u
         out_flags        = rx.flags;
     }
     (void)_rx_queue.pop();
+    if (sem_handle != nullptr) {
+        sem_handle->signal();
+    }
     return AP_HAL::CANIface::receive(out_frame, out_timestamp_us, out_flags);
 }
 
@@ -220,43 +216,6 @@ void CANIface::_poll(bool read, bool write)
     }
 }
 
-bool CANIface::configureFilters(const CanFilterConfig* const filter_configs,
-                              const std::uint16_t num_configs)
-{
-    if (filter_configs == nullptr || mode_ != FilteredMode) {
-        return false;
-    }
-    _hw_filters_container.clear();
-    _hw_filters_container.resize(num_configs);
-
-    for (unsigned i = 0; i < num_configs; i++) {
-        const CanFilterConfig& fc = filter_configs[i];
-        _hw_filters_container[i].can_id   = fc.id   & AP_HAL::CANFrame::MaskExtID;
-        _hw_filters_container[i].can_mask = fc.mask & AP_HAL::CANFrame::MaskExtID;
-        if (fc.id & AP_HAL::CANFrame::FlagEFF) {
-            _hw_filters_container[i].can_id |= CAN_EFF_FLAG;
-        }
-        if (fc.id & AP_HAL::CANFrame::FlagRTR) {
-            _hw_filters_container[i].can_id |= CAN_RTR_FLAG;
-        }
-        if (fc.mask & AP_HAL::CANFrame::FlagEFF) {
-            _hw_filters_container[i].can_mask |= CAN_EFF_FLAG;
-        }
-        if (fc.mask & AP_HAL::CANFrame::FlagRTR) {
-            _hw_filters_container[i].can_mask |= CAN_RTR_FLAG;
-        }
-    }
-
-    return true;
-}
-
-/**
- * SocketCAN emulates the CAN filters in software, so the number of filters is virtually unlimited.
- * This method returns a constant value.
- */
-static constexpr unsigned NumFilters = CAN_FILTER_NUMBER;
-uint16_t CANIface::getNumFilters() const { return NumFilters; }
-
 uint32_t CANIface::getErrorCount() const
 {
     uint32_t ec = 0;
@@ -268,8 +227,11 @@ void CANIface::_pollWrite()
 {
     while (_hasReadyTx()) {
         WITH_SEMAPHORE(sem);
+        if (!_hasReadyTx()) {
+            break;
+        }
         const CanTxItem tx = _tx_queue.top();
-        uint64_t curr_time = AP_HAL::native_micros64();
+        uint64_t curr_time = AP_HAL::micros64();
         if (tx.deadline >= curr_time) {
             // hal.console->printf("%x TDEAD: %lu CURRT: %lu DEL: %lu\n",tx.frame.id,  tx.deadline, curr_time, tx.deadline-curr_time);
             const int res = _write(tx.frame);
@@ -279,11 +241,12 @@ void CANIface::_pollWrite()
                     _pending_loopback_ids.insert(tx.frame.id);
                 }
                 stats.tx_success++;
+                stats.last_transmit_us = curr_time;
             } else if (res == 0) {            // Not transmitted, nor is it an error
-                stats.tx_full++;
+                stats.tx_overflow++;
                 break;                        // Leaving the loop, the frame remains enqueued for the next retry
             } else {                          // Transmission error
-                stats.tx_write_fail++;
+                stats.tx_rejected++;
             }
         } else {
             // hal.console->printf("TDEAD: %lu CURRT: %lu DEL: %lu\n", tx.deadline, curr_time, curr_time-tx.deadline);
@@ -302,7 +265,7 @@ bool CANIface::_pollRead()
     {
         iterations_count++;
         CanRxItem rx;
-        rx.timestamp_us = AP_HAL::native_micros64();  // Monotonic timestamp is not required to be precise (unlike UTC)
+        rx.timestamp_us = AP_HAL::micros64();  // Monotonic timestamp is not required to be precise (unlike UTC)
         bool loopback = false;
         const int res = _read(rx.frame, rx.timestamp_us, loopback);
         if (res == 1) {
@@ -381,15 +344,11 @@ int CANIface::_read(AP_HAL::CANFrame& frame, uint64_t& timestamp_us, bool& loopb
      */
     loopback = (msg.msg_flags & static_cast<int>(MSG_CONFIRM)) != 0;
 
-    if (!loopback && !_checkHWFilters(sockcan_frame)) {
-        return 0;
-    }
-
     frame = makeUavcanFrame(sockcan_frame);
     /*
      * Timestamp
      */
-    timestamp_us = AP_HAL::native_micros64();
+    timestamp_us = AP_HAL::micros64();
     return 1;
 }
 
@@ -432,20 +391,6 @@ bool CANIface::_wasInPendingLoopbackSet(const AP_HAL::CANFrame& frame)
     return false;
 }
 
-bool CANIface::_checkHWFilters(const can_frame& frame) const
-{
-    if (!_hw_filters_container.empty()) {
-        for (auto& f : _hw_filters_container) {
-            if (((frame.can_id & f.can_mask) ^ f.can_id) == 0) {
-                return true;
-            }
-        }
-        return false;
-    } else {
-        return true;
-    }
-}
-
 void CANIface::_updateDownStatusFromPollResult(const pollfd& pfd)
 {
     if (!_down && (pfd.revents & POLLERR)) {
@@ -455,23 +400,23 @@ void CANIface::_updateDownStatusFromPollResult(const pollfd& pfd)
 
         _down= error == ENETDOWN || error == ENODEV;
         stats.num_downs++;
-        Debug("Iface %d is dead; error %d", _fd, error);
     }
 }
 
-bool CANIface::init(const uint32_t bitrate, const OperatingMode mode)
+bool CANIface::init(const uint32_t bitrate)
 {
     char iface_name[16];
+#if HAL_LINUX_USE_VIRTUAL_CAN
+    sprintf(iface_name, "vcan%u", _self_index);
+#else
     sprintf(iface_name, "can%u", _self_index);
-
+#endif
     if (_initialized) {
         return _initialized;
     }
     bitrate_ = bitrate;
-    mode_ = mode;
     // TODO: Add possibility change bitrate
     _fd = _openSocket(iface_name);
-    Debug("Socket opened iface_name: %s fd: %d", iface_name, _fd);
     if (_fd > 0) {
         _bitrate = bitrate;
         _initialized = true;
@@ -503,8 +448,9 @@ bool CANIface::select(bool &read_select, bool &write_select,
                 stats.num_tx_poll_req++;
             }
         }
-        if (_evt_handle != nullptr && blocking_deadline > AP_HAL::native_micros64()) {
-            _evt_handle->wait(blocking_deadline - AP_HAL::native_micros64());
+        const uint64_t now_us = AP_HAL::micros64();
+        if (sem_handle != nullptr && blocking_deadline > now_us) {
+            IGNORE_RETURN(sem_handle->wait(blocking_deadline - now_us));
         }
     }
 
@@ -524,72 +470,18 @@ bool CANIface::select(bool &read_select, bool &write_select,
     return true;
 }
 
-bool CANIface::set_event_handle(AP_HAL::EventHandle* handle) {
-    _evt_handle = handle;
-    evt_can_socket[_self_index]._ifaces[_self_index] = this;
-    _evt_handle->set_source(&evt_can_socket[_self_index]);
-    return true;
-}
-
-
-bool CANIface::CANSocketEventSource::wait(uint64_t duration, AP_HAL::EventHandle* evt_handle)
+bool CANIface::set_event_handle(AP_HAL::BinarySemaphore *handle)
 {
-    if (evt_handle == nullptr) {
-        return false;
-    }
-    pollfd pollfds[HAL_NUM_CAN_IFACES] {};
-    uint8_t pollfd_iface_map[HAL_NUM_CAN_IFACES] {};
-    unsigned long int num_pollfds = 0;
-    
-    // Poll FD set setup
-    for (unsigned i = 0; i < HAL_NUM_CAN_IFACES; i++) {
-        if (_ifaces[i] == nullptr) {
-            continue;
-        }
-        if (_ifaces[i]->_down) {
-            continue;
-        }
-        pollfds[num_pollfds] = _ifaces[i]->_pollfd;
-        pollfd_iface_map[num_pollfds] = i;
-        num_pollfds++;
-        _ifaces[i]->stats.num_poll_waits++;
-    }
-
-    if (num_pollfds == 0) {
-        return true;
-    }
-
-    // Timeout conversion
-    auto ts = timespec();
-    ts.tv_sec = duration / 1000000LL;
-    ts.tv_nsec = (duration % 1000000LL) * 1000;
-
-    // Blocking here
-    const int res = ppoll(pollfds, num_pollfds, &ts, nullptr);
-
-    if (res < 0) {
-        return false;
-    }
-
-    // Handling poll output
-    for (unsigned i = 0; i < num_pollfds; i++) {
-        if (_ifaces[pollfd_iface_map[i]] == nullptr) {
-            continue;
-        }
-        _ifaces[pollfd_iface_map[i]]->_updateDownStatusFromPollResult(pollfds[i]);
-
-        const bool poll_read  = pollfds[i].revents & POLLIN;
-        const bool poll_write = pollfds[i].revents & POLLOUT;
-        _ifaces[pollfd_iface_map[i]]->_poll(poll_read, poll_write);
-    }
+    sem_handle = handle;
     return true;
 }
+
 
 void CANIface::get_stats(ExpandingString &str)
 {
     str.printf("tx_requests:    %u\n"
-               "tx_write_fail:  %u\n"
-               "tx_full:        %u\n"
+               "tx_rejected:    %u\n"
+               "tx_overflow:    %u\n"
                "tx_confirmed:   %u\n"
                "tx_success:     %u\n"
                "tx_timedout:    %u\n"
@@ -602,8 +494,8 @@ void CANIface::get_stats(ExpandingString &str)
                "num_poll_tx_events: %u\n"
                "num_poll_rx_events: %u\n",
                stats.tx_requests,
-               stats.tx_write_fail,
-               stats.tx_full,
+               stats.tx_rejected,
+               stats.tx_overflow,
                stats.tx_confirmed,
                stats.tx_success,
                stats.tx_timedout,

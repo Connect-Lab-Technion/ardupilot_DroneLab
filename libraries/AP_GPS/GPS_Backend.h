@@ -18,7 +18,12 @@
  */
 #pragma once
 
+#include "AP_GPS_config.h"
+
+#if AP_GPS_ENABLED
+
 #include <GCS_MAVLink/GCS_MAVLink.h>
+#include <GCS_MAVLink/GCS_config.h>
 #include <AP_RTC/JitterCorrection.h>
 #include "AP_GPS.h"
 #include "AP_GPS_config.h"
@@ -29,6 +34,14 @@
 #define AP_GPS_DEBUG_LOGGING_ENABLED 0
 #endif
 
+#ifndef AP_GPS_MB_MIN_LAG
+#define AP_GPS_MB_MIN_LAG 0.05f
+#endif
+
+#ifndef AP_GPS_MB_MAX_LAG
+#define AP_GPS_MB_MAX_LAG 0.25f
+#endif
+
 #if AP_GPS_DEBUG_LOGGING_ENABLED
 #include <AP_HAL/utility/RingBuffer.h>
 #endif
@@ -36,7 +49,7 @@
 class AP_GPS_Backend
 {
 public:
-    AP_GPS_Backend(AP_GPS &_gps, AP_GPS::GPS_State &_state, AP_HAL::UARTDriver *_port);
+    AP_GPS_Backend(AP_GPS &_gps, AP_GPS::Params &_params, AP_GPS::GPS_State &_state, AP_HAL::UARTDriver *_port);
 
     // we declare a virtual destructor so that GPS drivers can
     // override with a custom destructor if need be.
@@ -55,17 +68,21 @@ public:
 
     virtual void inject_data(const uint8_t *data, uint16_t len);
 
+#if HAL_GCS_ENABLED
     //MAVLink methods
     virtual bool supports_mavlink_gps_rtk_message() const { return false; }
+#if AP_GPS_GPS_RTK_SENDING_ENABLED || AP_GPS_GPS2_RTK_SENDING_ENABLED
     virtual void send_mavlink_gps_rtk(mavlink_channel_t chan);
+#endif
+    virtual void handle_msg(const mavlink_message_t &msg) { return ; }
+#endif
 
     virtual void broadcast_configuration_failure_reason(void) const { return ; }
 
-    virtual void handle_msg(const mavlink_message_t &msg) { return ; }
 #if HAL_MSP_GPS_ENABLED
     virtual void handle_msp(const MSP::msp_gps_data_message_t &pkt) { return; }
 #endif
-#if HAL_EXTERNAL_AHRS_ENABLED
+#if AP_EXTERNAL_AHRS_ENABLED
     virtual void handle_external(const AP_ExternalAHRS::gps_data_message_t &pkt) { return; }
 #endif
     
@@ -80,7 +97,9 @@ public:
     virtual const char *name() const = 0;
 
     void broadcast_gps_type() const;
+#if HAL_LOGGING_ENABLED
     virtual void Write_AP_Logger_Log_Startup_messages() const;
+#endif
 
     virtual bool prepare_for_arming(void) { return true; }
 
@@ -98,19 +117,19 @@ public:
         return gps.option_set(option);
     }
 
+    // Convert BCD date (DDMMYY) and time (MTK19 millisecond form) to GPS week and time
+    static void BCD_to_gps_time(uint32_t bcd_date, uint32_t bcd_time_ms, uint16_t& gps_week, uint32_t& gps_time_ms);
+
 protected:
     AP_HAL::UARTDriver *port;           ///< UART we are attached to
     AP_GPS &gps;                        ///< access to frontend (for parameters)
     AP_GPS::GPS_State &state;           ///< public state for this instance
+    AP_GPS::Params &params;
 
     uint64_t _last_pps_time_us;
     JitterCorrection jitter_correction;
     uint32_t _last_itow_ms;
     bool _have_itow;
-
-    // common utility functions
-    int32_t swap_int32(int32_t v) const;
-    int16_t swap_int16(int16_t v) const;
 
     /*
       fill in 3D velocity from 2D components
@@ -126,7 +145,10 @@ protected:
        fill in time_week_ms and time_week from BCD date and time components
        assumes MTK19 millisecond form of bcd_time
     */
-    void make_gps_time(uint32_t bcd_date, uint32_t bcd_milliseconds);
+    void make_gps_time(uint32_t bcd_date, uint32_t bcd_milliseconds)
+    {
+        BCD_to_gps_time(bcd_date, bcd_milliseconds, state.time_week, state.time_week_ms);
+    }
 
     void _detection_message(char *buffer, uint8_t buflen) const;
 
@@ -181,3 +203,5 @@ private:
 #endif
 
 };
+
+#endif  // AP_GPS_ENABLED

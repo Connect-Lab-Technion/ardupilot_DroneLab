@@ -14,6 +14,9 @@
 #
 # You should have received a copy of the GNU General Public License along
 # with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# flake8: noqa
+
 '''
 Waf tool for printing build summary. To be used, this must be loaded in the
 options(), configure() and build() functions.
@@ -49,6 +52,7 @@ header_text = {
     'size_bss': 'BSS (B)',
     'size_total': 'Total Flash Used (B)',
     'size_free_flash': 'Free Flash (B)',
+    'ext_flash_used': 'External Flash Used (B)',
 }
 
 def text(label, text=''):
@@ -169,22 +173,33 @@ def _build_summary(bld):
 # totals=True means relying on -t flag to give us a "(TOTALS)" output
 def _parse_size_output(s, s_all, totals=False):
 
-    # Get the size of .crash_log to remove it from .bss reporting
+    # Get the size of .crash_log and .heap to remove them from .bss reporting as
+    # binutils size includes in bss the size of any section that has the ALLOC
+    # flag but neither CODE nor HAS_CONTENTS (as reported by objdump -h). also
+    # get external flash size if applicable.
     crash_log_size = None
+    heap_size = 0
+    ext_flash_used = 0
     if s_all is not None:
         lines = s_all.splitlines()[1:]
         for line in lines:
             if ".crash_log" in line:
                 row = line.strip().split()
                 crash_log_size = int(row[1])
-                break
+            if ".heap" in line:
+                row = line.strip().split()
+                heap_size = int(row[1])
+            if ".extflash" in line:
+                row = line.strip().split()
+                if int(row[1]) > 0:
+                    ext_flash_used = int(row[1])
 
     import re
     pattern = re.compile("^.*TOTALS.*$")
     lines = s.splitlines()[1:]
     l = []
     for line in lines:
-      if pattern.match(line) or totals==False:
+      if pattern.match(line) or totals is False:
         row = line.strip().split()
 
         # check if crash_log wasn't found
@@ -197,14 +212,16 @@ def _parse_size_output(s, s_all, totals=False):
             # reports BSS with crash_log included
             size_bss = int(row[2]) - crash_log_size
             size_free_flash = crash_log_size
+        size_bss -= heap_size # remove also-included default heap section size from bss
 
         l.append(dict(
             size_text=int(row[0]),
             size_data=int(row[1]),
             size_bss=size_bss,
             # Total Flash Cost = Data + Text
-            size_total=int(row[0]) + int(row[1]),
+            size_total=int(row[0]) + int(row[1]) - ext_flash_used,
             size_free_flash=size_free_flash,
+            ext_flash_used= ext_flash_used if ext_flash_used else None,
         ))
     return l
 
@@ -285,4 +302,5 @@ def configure(cfg):
             'size_bss',
             'size_total',
             'size_free_flash',
+            'ext_flash_used',
         ]

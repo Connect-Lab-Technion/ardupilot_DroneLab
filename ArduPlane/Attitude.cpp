@@ -8,14 +8,29 @@
 float Plane::calc_speed_scaler(void)
 {
     float aspeed, speed_scaler;
-    if (ahrs.airspeed_estimate(aspeed)) {
+    if (ahrs.airspeed_EAS(aspeed)) {
         if (aspeed > auto_state.highest_airspeed && arming.is_armed_and_safety_off()) {
             auto_state.highest_airspeed = aspeed;
         }
         // ensure we have scaling over the full configured airspeed
         const float airspeed_min = MAX(aparm.airspeed_min, MIN_AIRSPEED_MIN);
         const float scale_min = MIN(0.5, g.scaling_speed / (2.0 * aparm.airspeed_max));
+#if HAL_QUADPLANE_ENABLED
+        float scale_max;
+        if (quadplane.is_flying_vtol()) {
+            // vtol aircraft can generate excessive large aero control surface deflections
+            // during VTOL operation because the low airspeed can create large speed scaler
+            // values at a flight condition where aero control surfaces have little influence.
+            const float stall_airspeed_1g = is_positive(aparm.airspeed_stall)
+                                            ? aparm.airspeed_stall : 0.7f * airspeed_min;
+            scale_max = g.scaling_speed / stall_airspeed_1g;
+        } else {
+            // use the legacy scaling limit for FW flight
+            scale_max = MAX(2.0, g.scaling_speed / (0.7 * airspeed_min));
+        }
+#else
         const float scale_max = MAX(2.0, g.scaling_speed / (0.7 * airspeed_min));
+#endif
         if (aspeed > 0.0001f) {
             speed_scaler = g.scaling_speed / aspeed;
         } else {
@@ -24,7 +39,7 @@ float Plane::calc_speed_scaler(void)
         speed_scaler = constrain_float(speed_scaler, scale_min, scale_max);
 
 #if HAL_QUADPLANE_ENABLED
-        if (quadplane.in_vtol_mode() && arming.is_armed_and_safety_off()) {
+        if ((quadplane.in_vtol_mode() || quadplane.in_assisted_flight()) && arming.is_armed_and_safety_off()) {
             // when in VTOL modes limit surface movement at low speed to prevent instability
             float threshold = airspeed_min * 0.5;
             if (aspeed < threshold) {
@@ -32,7 +47,7 @@ float Plane::calc_speed_scaler(void)
                 speed_scaler = MIN(speed_scaler, new_scaler);
 
                 // we also decay the integrator to prevent an integrator from before
-                // we were at low speed persistint at high speed
+                // we were at low speed persistent at high speed
                 rollController.decay_I();
                 pitchController.decay_I();
                 yawController.decay_I();
@@ -42,16 +57,20 @@ float Plane::calc_speed_scaler(void)
     } else if (arming.is_armed_and_safety_off()) {
         // scale assumed surface movement using throttle output
         float throttle_out = MAX(SRV_Channels::get_output_scaled(SRV_Channel::k_throttle), 1);
-        speed_scaler = sqrtf(THROTTLE_CRUISE / throttle_out);
+        // we use a fixed value here as changing the trim throttle
+        // value is often done at runtime - and changing that
+        // shouldn't change the speed scaler here (it will change the
+        // effective PID values)
+        speed_scaler = sqrtf(AP_PLANE_TRIM_THROTTLE_DEFAULT / throttle_out);
         // This case is constrained tighter as we don't have real speed info
         speed_scaler = constrain_float(speed_scaler, 0.6f, 1.67f);
     } else {
         // no speed estimate and not armed, use a unit scaling
         speed_scaler = 1;
     }
-    if (!plane.ahrs.airspeed_sensor_enabled()  && 
-        (plane.g2.flight_options & FlightOptions::SURPRESS_TKOFF_SCALING) &&
-        (plane.flight_stage == AP_FixedWing::FlightStage::TAKEOFF)) { //scaling is surpressed during climb phase of automatic takeoffs with no airspeed sensor being used due to problems with inaccurate airspeed estimates
+    if (!plane.ahrs.using_airspeed_sensor()  && 
+        (plane.flight_option_enabled(FlightOptions::SURPRESS_TKOFF_SCALING)) &&
+        (plane.flight_stage == AP_FixedWing::FlightStage::TAKEOFF)) { //scaling is suppressed during climb phase of automatic takeoffs with no airspeed sensor being used due to problems with inaccurate airspeed estimates
         return MIN(speed_scaler, 1.0f) ;
     }
     return speed_scaler;
@@ -119,8 +138,17 @@ void Plane::stabilize_roll()
         nav_roll_cd += 18000;
         if (ahrs.roll_sensor < 0) nav_roll_cd -= 36000;
     }
+    float roll_out = stabilize_roll_get_roll_out();
 
-    const float roll_out = stabilize_roll_get_roll_out();
+#if AP_PLANE_SYSTEMID_ENABLED
+    const auto &systemid = plane.g2.systemid;
+    if (systemid.is_running_fw()) {
+        Vector3f offset;
+        offset = systemid.get_output_offset();
+        roll_out += offset.x * 100.0f;
+    }
+#endif 
+
     SRV_Channels::set_output_scaled(SRV_Channel::k_aileron, roll_out);
 }
 
@@ -131,6 +159,16 @@ float Plane::stabilize_roll_get_roll_out()
     if (!quadplane.use_fw_attitude_controllers()) {
         // use the VTOL rate for control, to ensure consistency
         const auto &pid_info = quadplane.attitude_control->get_rate_roll_pid().get_pid_info();
+
+        // scale FF to angle P
+        if (quadplane.option_is_set(QuadPlane::Option::SCALE_FF_ANGLE_P)) {
+            const float mc_angR = quadplane.attitude_control->get_angle_roll_p().kP()
+                * quadplane.attitude_control->get_last_angle_P_scale().x;
+            if (is_positive(mc_angR)) {
+                rollController.set_ff_scale(MIN(1.0, 1.0 / (mc_angR * rollController.tau())));
+            }
+        }
+
         const float roll_out = rollController.get_rate_out(degrees(pid_info.target), speed_scaler);
         /* when slaving fixed wing control to VTOL control we need to decay the integrator to prevent
            opposing integrators balancing between the two controllers
@@ -145,7 +183,7 @@ float Plane::stabilize_roll_get_roll_out()
         disable_integrator = true;
     }
     return rollController.get_servo_out(nav_roll_cd - ahrs.roll_sensor, speed_scaler, disable_integrator,
-                                        ground_mode && !(plane.g2.flight_options & FlightOptions::DISABLE_GROUND_PID_SUPPRESSION));
+                                        ground_mode && !(plane.flight_option_enabled(FlightOptions::DISABLE_GROUND_PID_SUPPRESSION)));
 }
 
 /*
@@ -163,7 +201,17 @@ void Plane::stabilize_pitch()
         return;
     }
 
-    const float pitch_out = stabilize_pitch_get_pitch_out();
+    float pitch_out = stabilize_pitch_get_pitch_out();
+
+#if AP_PLANE_SYSTEMID_ENABLED
+    const auto &systemid = plane.g2.systemid;
+    if (systemid.is_running_fw()) {
+        Vector3f offset;
+        offset = systemid.get_output_offset();
+        pitch_out += offset.y * 100.0f;
+    }
+#endif 
+
     SRV_Channels::set_output_scaled(SRV_Channel::k_elevator, pitch_out);
 }
 
@@ -174,6 +222,16 @@ float Plane::stabilize_pitch_get_pitch_out()
     if (!quadplane.use_fw_attitude_controllers()) {
         // use the VTOL rate for control, to ensure consistency
         const auto &pid_info = quadplane.attitude_control->get_rate_pitch_pid().get_pid_info();
+
+        // scale FF to angle P
+        if (quadplane.option_is_set(QuadPlane::Option::SCALE_FF_ANGLE_P)) {
+            const float mc_angP = quadplane.attitude_control->get_angle_pitch_p().kP()
+                * quadplane.attitude_control->get_last_angle_P_scale().y;
+            if (is_positive(mc_angP)) {
+                pitchController.set_ff_scale(MIN(1.0, 1.0 / (mc_angP * pitchController.tau())));
+            }
+        }
+
         const int32_t pitch_out = pitchController.get_rate_out(degrees(pid_info.target), speed_scaler);
         /* when slaving fixed wing control to VTOL control we need to decay the integrator to prevent
            opposing integrators balancing between the two controllers
@@ -182,14 +240,14 @@ float Plane::stabilize_pitch_get_pitch_out()
         return pitch_out;
     }
 #endif
-    // if LANDING_FLARE RCx_OPTION switch is set and in FW mode, manual throttle,throttle idle then set pitch to LAND_PITCH_CD if flight option FORCE_FLARE_ATTITUDE is set
+    // if LANDING_FLARE RCx_OPTION switch is set and in FW mode, manual throttle,throttle idle then set pitch to LAND_PITCH_DEG if flight option FORCE_FLARE_ATTITUDE is set
 #if HAL_QUADPLANE_ENABLED
-    const bool quadplane_in_transition = quadplane.in_transition();
+    const bool quadplane_in_frwd_transition = quadplane.in_frwd_transition();
 #else
-    const bool quadplane_in_transition = false;
+    const bool quadplane_in_frwd_transition = false;
 #endif
 
-    int32_t demanded_pitch = nav_pitch_cd + g.pitch_trim_cd + SRV_Channels::get_output_scaled(SRV_Channel::k_throttle) * g.kff_throttle_to_pitch;
+    int32_t demanded_pitch = nav_pitch_cd + int32_t(g.pitch_trim * 100.0) + SRV_Channels::get_output_scaled(SRV_Channel::k_throttle) * g.kff_throttle_to_pitch;
     bool disable_integrator = false;
     if (control_mode == &mode_stabilize && channel_pitch->get_control_in() != 0) {
         disable_integrator = true;
@@ -199,7 +257,7 @@ float Plane::stabilize_pitch_get_pitch_out()
        - throttle stick at zero thrust
        - in fixed wing non auto-throttle mode
     */
-    if (!quadplane_in_transition &&
+    if (!quadplane_in_frwd_transition &&
         !control_mode->is_vtol_mode() &&
         !control_mode->does_auto_throttle() &&
         flare_mode == FlareMode::ENABLED_PITCH_TARGET &&
@@ -208,23 +266,29 @@ float Plane::stabilize_pitch_get_pitch_out()
     }
 
     return pitchController.get_servo_out(demanded_pitch - ahrs.pitch_sensor, speed_scaler, disable_integrator,
-                                         ground_mode && !(plane.g2.flight_options & FlightOptions::DISABLE_GROUND_PID_SUPPRESSION));
+                                         ground_mode && !(plane.flight_option_enabled(FlightOptions::DISABLE_GROUND_PID_SUPPRESSION)));
 }
 
 /*
   this gives the user control of the aircraft in stabilization modes, only used in Stabilize Mode
+  to be moved to mode_stabilize.cpp in future
  */
-void Plane::stabilize_stick_mixing_direct()
+void ModeStabilize::stabilize_stick_mixing_direct()
 {
-    if (!stick_mixing_enabled()) {
+    if (!plane.stick_mixing_enabled()) {
         return;
     }
+#if HAL_QUADPLANE_ENABLED
+    if (!plane.quadplane.allow_stick_mixing()) {
+        return;
+    }
+#endif
     float aileron = SRV_Channels::get_output_scaled(SRV_Channel::k_aileron);
-    aileron = channel_roll->stick_mixing(aileron);
+    aileron = plane.channel_roll->stick_mixing(aileron);
     SRV_Channels::set_output_scaled(SRV_Channel::k_aileron, aileron);
 
     float elevator = SRV_Channels::get_output_scaled(SRV_Channel::k_elevator);
-    elevator = channel_pitch->stick_mixing(elevator);
+    elevator = plane.channel_pitch->stick_mixing(elevator);
     SRV_Channels::set_output_scaled(SRV_Channel::k_elevator, elevator);
 }
 
@@ -249,16 +313,15 @@ void Plane::stabilize_stick_mixing_fbw()
 #if QAUTOTUNE_ENABLED
         control_mode == &mode_qautotune ||
 #endif
+        !quadplane.allow_stick_mixing() ||
 #endif  // HAL_QUADPLANE_ENABLED
         control_mode == &mode_training) {
         return;
     }
-    // do FBW style stick mixing. We don't treat it linearly
-    // however. For inputs up to half the maximum, we use linear
-    // addition to the nav_roll and nav_pitch. Above that it goes
-    // non-linear and ends up as 2x the maximum, to ensure that
-    // the user can direct the plane in any direction with stick
-    // mixing.
+    // do FBW style roll stick mixing. We don't treat it linearly however. For
+    // inputs up to half the maximum, we use linear addition to the nav_roll.
+    // Above that it goes non-linear and ends up as 2x the maximum, to ensure
+    // that the user can direct the plane in any direction with stick mixing.
     float roll_input = channel_roll->norm_input_dz();
     if (roll_input > 0.5f) {
         roll_input = (3*roll_input - 1);
@@ -268,11 +331,18 @@ void Plane::stabilize_stick_mixing_fbw()
     nav_roll_cd += roll_input * roll_limit_cd;
     nav_roll_cd = constrain_int32(nav_roll_cd, -roll_limit_cd, roll_limit_cd);
 
-    if ((control_mode == &mode_loiter) && (plane.g2.flight_options & FlightOptions::ENABLE_LOITER_ALT_CONTROL)) {
+    if (plane.g.stick_mixing == StickMixing::FBW_NO_PITCH) {
+        return;
+    }
+    if ((control_mode == &mode_loiter) && (plane.flight_option_enabled(FlightOptions::ENABLE_LOITER_ALT_CONTROL))) {
         // loiter is using altitude control based on the pitch stick, don't use it again here
         return;
     }
 
+    // do FBW-A style pitch stick mixing. Use the same non-linear approach as
+    // roll, but based on the pitch range rather than the limits to ensure full
+    // stick deflection can override either limit regardless of current
+    // attitude.
     float pitch_input = channel_pitch->norm_input_dz();
     if (pitch_input > 0.5f) {
         pitch_input = (3*pitch_input - 1);
@@ -282,12 +352,9 @@ void Plane::stabilize_stick_mixing_fbw()
     if (fly_inverted()) {
         pitch_input = -pitch_input;
     }
-    if (pitch_input > 0) {
-        nav_pitch_cd += pitch_input * aparm.pitch_limit_max_cd;
-    } else {
-        nav_pitch_cd += -(pitch_input * pitch_limit_min_cd);
-    }
-    nav_pitch_cd = constrain_int32(nav_pitch_cd, pitch_limit_min_cd, aparm.pitch_limit_max_cd.get());
+    const float pitch_range = aparm.pitch_limit_max.get() - pitch_limit_min;
+    nav_pitch_cd += pitch_input * (pitch_range / 2.0f) * 100;
+    nav_pitch_cd = constrain_int32(nav_pitch_cd, pitch_limit_min*100, aparm.pitch_limit_max.get()*100);
 }
 
 
@@ -300,38 +367,61 @@ void Plane::stabilize_stick_mixing_fbw()
  */
 void Plane::stabilize_yaw()
 {
+    bool ground_steering = false;
     if (landing.is_flaring()) {
         // in flaring then enable ground steering
-        steering_control.ground_steering = true;
+        ground_steering = true;
     } else {
         // otherwise use ground steering when no input control and we
         // are below the GROUND_STEER_ALT
-        steering_control.ground_steering = (channel_roll->get_control_in() == 0 && 
+        ground_steering = (channel_roll->get_control_in() == 0 && 
                                             fabsf(relative_altitude) < g.ground_steer_alt);
         if (!landing.is_ground_steering_allowed()) {
             // don't use ground steering on landing approach
-            steering_control.ground_steering = false;
+            ground_steering = false;
         }
     }
 
 
     /*
-      first calculate steering_control.steering for a nose or tail
+      first calculate steering for a nose or tail
       wheel. We use "course hold" mode for the rudder when either performing
       a flare (when the wings are held level) or when in course hold in
       FBWA mode (when we are below GROUND_STEER_ALT)
      */
+    float steering_output = 0.0;
     if (landing.is_flaring() ||
-        (steer_state.hold_course_cd != -1 && steering_control.ground_steering)) {
-        calc_nav_yaw_course();
-    } else if (steering_control.ground_steering) {
-        calc_nav_yaw_ground();
+        (steer_state.hold_course_cd != -1 && ground_steering)) {
+        steering_output = calc_nav_yaw_course();
+    } else if (ground_steering) {
+        steering_output = calc_nav_yaw_ground();
     }
 
     /*
-      now calculate steering_control.rudder for the rudder
+      now calculate rudder for the rudder
      */
-    calc_nav_yaw_coordinated();
+    const float rudder_output = calc_nav_yaw_coordinated();
+
+    if (!ground_steering) {
+        // Not doing ground steering, output rudder on steering channel
+        SRV_Channels::set_output_scaled(SRV_Channel::k_rudder, rudder_output);
+        SRV_Channels::set_output_scaled(SRV_Channel::k_steering, rudder_output);
+
+    } else if (!SRV_Channels::function_assigned(SRV_Channel::k_steering)) {
+        // Ground steering active but no steering output configured, output steering on rudder channel
+        SRV_Channels::set_output_scaled(SRV_Channel::k_rudder, steering_output);
+        SRV_Channels::set_output_scaled(SRV_Channel::k_steering, steering_output);
+
+    } else {
+        // Ground steering with both steering and rudder channels
+        SRV_Channels::set_output_scaled(SRV_Channel::k_rudder, rudder_output);
+        SRV_Channels::set_output_scaled(SRV_Channel::k_steering, steering_output);
+    }
+
+#if HAL_QUADPLANE_ENABLED
+    // possibly recover from a spin
+    quadplane.assist.output_spin_recovery();
+#endif
 }
 
 /*
@@ -339,35 +429,27 @@ void Plane::stabilize_yaw()
  */
 void Plane::stabilize()
 {
-    if (control_mode == &mode_manual) {
-        // reset steering controls
-        steer_state.locked_course = false;
-        steer_state.locked_course_err = 0;
-        return;
-    }
-
     uint32_t now = AP_HAL::millis();
-    bool allow_stick_mixing = true;
 #if HAL_QUADPLANE_ENABLED
     if (quadplane.available()) {
-        quadplane.transition->set_FW_roll_pitch(nav_pitch_cd, nav_roll_cd, allow_stick_mixing);
+        quadplane.transition->set_FW_roll_pitch(nav_pitch_cd, nav_roll_cd);
+    }
+#endif
+
+#if AP_PLANE_SYSTEMID_ENABLED
+    if (plane.g2.systemid.is_running_fw()) {
+        plane.g2.systemid.fw_update();
     }
 #endif
 
     if (now - last_stabilize_ms > 2000) {
-        // if we haven't run the rate controllers for 2 seconds then
-        // reset the integrators
-        rollController.reset_I();
-        pitchController.reset_I();
-        yawController.reset_I();
-
-        // and reset steering controls
-        steer_state.locked_course = false;
-        steer_state.locked_course_err = 0;
+        // if we haven't run the rate controllers for 2 seconds then reset
+        control_mode->reset_controllers();
     }
     last_stabilize_ms = now;
 
-    if (control_mode == &mode_training) {
+    if (control_mode == &mode_training ||
+            control_mode == &mode_manual) {
         plane.control_mode->run();
 #if AP_SCRIPTING_ENABLED
     } else if (nav_scripting_active()) {
@@ -377,47 +459,21 @@ void Plane::stabilize()
         const float elevator = pitchController.get_rate_out(nav_scripting.pitch_rate_dps, speed_scaler);
         SRV_Channels::set_output_scaled(SRV_Channel::k_aileron, aileron);
         SRV_Channels::set_output_scaled(SRV_Channel::k_elevator, elevator);
+        float rudder = 0;
         if (yawController.rate_control_enabled()) {
-            float rudder = nav_scripting.rudder_offset_pct * 45;
+            rudder = nav_scripting.rudder_offset_pct * 45;
             if (nav_scripting.run_yaw_rate_controller) {
                 rudder += yawController.get_rate_out(nav_scripting.yaw_rate_dps, speed_scaler, false);
             } else {
                 yawController.reset_I();
             }
-            steering_control.rudder = rudder;
         }
-#endif
-    } else if (control_mode == &mode_acro) {
-        plane.control_mode->run();
-    } else if (control_mode == &mode_stabilize) {
-        stabilize_roll();
-        stabilize_pitch();
-        if (allow_stick_mixing) {
-            stabilize_stick_mixing_direct();
-        }
-        stabilize_yaw();
-#if HAL_QUADPLANE_ENABLED
-    } else if (control_mode->is_vtol_mode() && !quadplane.tailsitter.in_vtol_transition(now)) {
-        // run controlers specific to this mode
-        plane.control_mode->run();
-
-        // we also stabilize using fixed wing surfaces
-        if (plane.control_mode->mode_number() == Mode::Number::QACRO) {
-            plane.mode_acro.run();
-        } else {
-            stabilize_roll();
-            stabilize_pitch();
-        }
+        SRV_Channels::set_output_scaled(SRV_Channel::k_rudder, rudder);
+        SRV_Channels::set_output_scaled(SRV_Channel::k_steering, rudder);
+        SRV_Channels::set_output_scaled(SRV_Channel::k_throttle, plane.nav_scripting.throttle_pct);
 #endif
     } else {
-        // Direct stick mixing functionality has been removed, so as not to remove all stick mixing from the user completely
-        // the old direct option is now used to enable fbw mixing, this is easier than doing a param conversion.
-        if (allow_stick_mixing && ((g.stick_mixing == StickMixing::FBW) || (g.stick_mixing == StickMixing::DIRECT_REMOVED))) {
-            stabilize_stick_mixing_fbw();
-        }
-        stabilize_roll();
-        stabilize_pitch();
-        stabilize_yaw();
+        plane.control_mode->run();
     }
 
     /*
@@ -442,6 +498,10 @@ void Plane::stabilize()
 }
 
 
+/*
+ * Set the throttle output.
+ * This is called by TECS-enabled flight modes, e.g. AUTO, GUIDED, etc.
+*/
 void Plane::calc_throttle()
 {
     if (aparm.throttle_cruise <= 1) {
@@ -452,15 +512,8 @@ void Plane::calc_throttle()
         return;
     }
 
+    // Read the TECS throttle output and set it to the throttle channel.
     float commanded_throttle = TECS_controller.get_throttle_demand();
-
-    // Received an external msg that guides throttle in the last 3 seconds?
-    if (control_mode->is_guided_mode() &&
-            plane.guided_state.last_forced_throttle_ms > 0 &&
-            millis() - plane.guided_state.last_forced_throttle_ms < 3000) {
-        commanded_throttle = plane.guided_state.forced_throttle;
-    }
-
     SRV_Channels::set_output_scaled(SRV_Channel::k_throttle, commanded_throttle);
 }
 
@@ -471,7 +524,7 @@ void Plane::calc_throttle()
 /*
   calculate yaw control for coordinated flight
  */
-void Plane::calc_nav_yaw_coordinated()
+int16_t Plane::calc_nav_yaw_coordinated()
 {
     const float speed_scaler = get_speed_scaler();
     bool disable_integrator = false;
@@ -480,17 +533,17 @@ void Plane::calc_nav_yaw_coordinated()
     int16_t commanded_rudder;
     bool using_rate_controller = false;
 
-    // Received an external msg that guides yaw in the last 3 seconds?
+    // Received an external msg that guides yaw within g2.guided_timeout?
     if (control_mode->is_guided_mode() &&
             plane.guided_state.last_forced_rpy_ms.z > 0 &&
-            millis() - plane.guided_state.last_forced_rpy_ms.z < 3000) {
+            millis() - plane.guided_state.last_forced_rpy_ms.z < g2.guided_timeout*1000.0f) {
         commanded_rudder = plane.guided_state.forced_rpy_cd.z;
     } else if (autotuning && g.acro_yaw_rate > 0 && yawController.rate_control_enabled()) {
         // user is doing an AUTOTUNE with yaw rate control
         const float rudd_expo = rudder_in_expo(true);
         const float yaw_rate = (rudd_expo/SERVO_MAX) * g.acro_yaw_rate;
-        // add in the corrdinated turn yaw rate to make it easier to fly while tuning the yaw rate controller
-        const float coordination_yaw_rate = degrees(GRAVITY_MSS * tanf(radians(nav_roll_cd*0.01f))/MAX(aparm.airspeed_min,smoothed_airspeed));
+        // add in the coordinated turn yaw rate to make it easier to fly while tuning the yaw rate controller
+        const float coordination_yaw_rate = degrees(GRAVITY_MSS * tanf(cd_to_rad(nav_roll_cd))/MAX(aparm.airspeed_min,smoothed_airspeed));
         commanded_rudder = yawController.get_rate_out(yaw_rate+coordination_yaw_rate,  speed_scaler, false);
         using_rate_controller = true;
     } else {
@@ -505,35 +558,35 @@ void Plane::calc_nav_yaw_coordinated()
         commanded_rudder += rudder_in;
     }
 
-    steering_control.rudder = constrain_int16(commanded_rudder, -4500, 4500);
-
     if (!using_rate_controller) {
         /*
           When not running the yaw rate controller, we need to reset the rate
         */
         yawController.reset_rate_PID();
     }
+
+    return constrain_int16(commanded_rudder, -4500, 4500);
 }
 
 /*
   calculate yaw control for ground steering with specific course
  */
-void Plane::calc_nav_yaw_course(void)
+int16_t Plane::calc_nav_yaw_course(void)
 {
     // holding a specific navigation course on the ground. Used in
     // auto-takeoff and landing
     int32_t bearing_error_cd = nav_controller->bearing_error_cd();
-    steering_control.steering = steerController.get_steering_out_angle_error(bearing_error_cd);
+    int16_t steering = steerController.get_steering_out_angle_error(bearing_error_cd);
     if (stick_mixing_enabled()) {
-        steering_control.steering = channel_rudder->stick_mixing(steering_control.steering);
+        steering = channel_rudder->stick_mixing(steering);
     }
-    steering_control.steering = constrain_int16(steering_control.steering, -4500, 4500);
+    return constrain_int16(steering, -4500, 4500);
 }
 
 /*
   calculate yaw control for ground steering
  */
-void Plane::calc_nav_yaw_ground(void)
+int16_t Plane::calc_nav_yaw_ground(void)
 {
     if (gps.ground_speed() < 1 && 
         is_zero(get_throttle_input()) &&
@@ -542,8 +595,7 @@ void Plane::calc_nav_yaw_ground(void)
         // manual rudder control while still
         steer_state.locked_course = false;
         steer_state.locked_course_err = 0;
-        steering_control.steering = rudder_input();
-        return;
+        return rudder_input();
     }
 
     // if we haven't been steering for 1s then clear locked course
@@ -570,15 +622,16 @@ void Plane::calc_nav_yaw_ground(void)
         }
     }
 
+    int16_t steering;
     if (!steer_state.locked_course) {
         // use a rate controller at the pilot specified rate
-        steering_control.steering = steerController.get_steering_out_rate(steer_rate);
+        steering = steerController.get_steering_out_rate(steer_rate);
     } else {
         // use a error controller on the summed error
-        int32_t yaw_error_cd = -ToDeg(steer_state.locked_course_err)*100;
-        steering_control.steering = steerController.get_steering_out_angle_error(yaw_error_cd);
+        int32_t yaw_error_cd = -degrees(steer_state.locked_course_err)*100;
+        steering = steerController.get_steering_out_angle_error(yaw_error_cd);
     }
-    steering_control.steering = constrain_int16(steering_control.steering, -4500, 4500);
+    return constrain_int16(steering, -4500, 4500);
 }
 
 
@@ -587,18 +640,8 @@ void Plane::calc_nav_yaw_ground(void)
  */
 void Plane::calc_nav_pitch()
 {
-    // Calculate the Pitch of the plane
-    // --------------------------------
     int32_t commanded_pitch = TECS_controller.get_pitch_demand();
-
-    // Received an external msg that guides roll in the last 3 seconds?
-    if (control_mode->is_guided_mode() &&
-            plane.guided_state.last_forced_rpy_ms.y > 0 &&
-            millis() - plane.guided_state.last_forced_rpy_ms.y < 3000) {
-        commanded_pitch = plane.guided_state.forced_rpy_cd.y;
-    }
-
-    nav_pitch_cd = constrain_int32(commanded_pitch, pitch_limit_min_cd, aparm.pitch_limit_max_cd.get());
+    nav_pitch_cd = constrain_int32(commanded_pitch, pitch_limit_min*100, aparm.pitch_limit_max.get()*100);
 }
 
 
@@ -608,43 +651,6 @@ void Plane::calc_nav_pitch()
 void Plane::calc_nav_roll()
 {
     int32_t commanded_roll = nav_controller->nav_roll_cd();
-
-    // Received an external msg that guides roll in the last 3 seconds?
-    if (control_mode->is_guided_mode() &&
-            plane.guided_state.last_forced_rpy_ms.x > 0 &&
-            millis() - plane.guided_state.last_forced_rpy_ms.x < 3000) {
-        commanded_roll = plane.guided_state.forced_rpy_cd.x;
-#if OFFBOARD_GUIDED == ENABLED
-    // guided_state.target_heading is radians at this point between -pi and pi ( defaults to -4 )
-    } else if ((control_mode == &mode_guided) && (guided_state.target_heading_type != GUIDED_HEADING_NONE) ) {
-        uint32_t tnow = AP_HAL::millis();
-        float delta = (tnow - guided_state.target_heading_time_ms) * 1e-3f;
-        guided_state.target_heading_time_ms = tnow;
-
-        float error = 0.0f;
-        if (guided_state.target_heading_type == GUIDED_HEADING_HEADING) {
-            error = wrap_PI(guided_state.target_heading - AP::ahrs().yaw);
-        } else {
-            Vector2f groundspeed = AP::ahrs().groundspeed_vector();
-            error = wrap_PI(guided_state.target_heading - atan2f(-groundspeed.y, -groundspeed.x) + M_PI);
-        }
-
-        float bank_limit = degrees(atanf(guided_state.target_heading_accel_limit/GRAVITY_MSS)) * 1e2f;
-
-        g2.guidedHeading.update_error(error, delta); // push error into AC_PID , possible improvement is to use update_all instead.?
-
-        float i = g2.guidedHeading.get_i(); // get integrator TODO
-        if (((is_negative(error) && !guided_state.target_heading_limit_low) || (is_positive(error) && !guided_state.target_heading_limit_high))) {
-            i = g2.guidedHeading.get_i();
-        }
-
-        float desired = g2.guidedHeading.get_p() + i + g2.guidedHeading.get_d();
-        guided_state.target_heading_limit_low = (desired <= -bank_limit);
-        guided_state.target_heading_limit_high = (desired >= bank_limit);
-        commanded_roll = constrain_float(desired, -bank_limit, bank_limit);
-#endif // OFFBOARD_GUIDED == ENABLED
-    }
-
     nav_roll_cd = constrain_int32(commanded_roll, -roll_limit_cd, roll_limit_cd);
     update_load_factor();
 }
@@ -666,9 +672,7 @@ void Plane::adjust_nav_pitch_throttle(void)
 
 
 /*
-  calculate a new aerodynamic_load_factor and limit nav_roll_cd to
-  ensure that the load factor does not take us below the sustainable
-  airspeed
+  calculate a new aerodynamic_load_factor
  */
 void Plane::update_load_factor(void)
 {
@@ -677,8 +681,19 @@ void Plane::update_load_factor(void)
         // limit to 85 degrees to prevent numerical errors
         demanded_roll = 85;
     }
-    aerodynamic_load_factor = 1.0f / safe_sqrt(cosf(radians(demanded_roll)));
 
+    // loadFactor = liftForce / gravityForce, where gravityForce = liftForce * cos(roll) on balanced horizontal turn
+    aerodynamic_load_factor = 1.0f / cosf(radians(demanded_roll));
+
+    apply_load_factor_roll_limits();
+}
+
+/*
+  limit nav_roll_cd to ensure that the load factor does not take us below the
+  sustainable airspeed
+ */
+void Plane::apply_load_factor_roll_limits(void)
+{
 #if HAL_QUADPLANE_ENABLED
     if (quadplane.available() && quadplane.transition->set_FW_roll_limit(roll_limit_cd)) {
         nav_roll_cd = constrain_int32(nav_roll_cd, -roll_limit_cd, roll_limit_cd);
@@ -701,24 +716,48 @@ void Plane::update_load_factor(void)
     }
 #endif
 
-    float max_load_factor = smoothed_airspeed / MAX(aparm.airspeed_min, 1);
+    float stall_airspeed_1g = is_positive(aparm.airspeed_stall)
+                                  ? aparm.airspeed_stall
+                                  : aparm.airspeed_min;
+
+    float max_load_factor =
+        sq(smoothed_airspeed / MAX(stall_airspeed_1g, 1));
+
+    // allow limiting roll command down to wings-level when necessary if
+    // airspeed is accurate and airspeed stall is set (implying low load factor
+    // overhead)
+    const bool enforce_full_roll_limit =
+        flight_option_enabled(FlightOptions::ENABLE_FULL_AERO_LF_ROLL_LIMITS) &&
+        ahrs.using_airspeed_sensor() && is_positive(aparm.airspeed_stall);
+
+    const float level_roll_limit_deg = g.level_roll_limit;
+    float lf_roll_limit_deg = aparm.roll_limit;
     if (max_load_factor <= 1) {
-        // our airspeed is below the minimum airspeed. Limit roll to
-        // 25 degrees
-        nav_roll_cd = constrain_int32(nav_roll_cd, -2500, 2500);
-        roll_limit_cd = MIN(roll_limit_cd, 2500);
-    } else if (max_load_factor < aerodynamic_load_factor) {
-        // the demanded nav_roll would take us past the aerodymamic
-        // load limit. Limit our roll to a bank angle that will keep
-        // the load within what the airframe can handle. We always
-        // allow at least 25 degrees of roll however, to ensure the
-        // aircraft can be maneuvered with a bad airspeed estimate. At
-        // 25 degrees the load factor is 1.1 (10%)
-        int32_t roll_limit = degrees(acosf(sq(1.0f / max_load_factor)))*100;
-        if (roll_limit < 2500) {
-            roll_limit = 2500;
+        if (enforce_full_roll_limit) {
+            lf_roll_limit_deg = level_roll_limit_deg;
+        } else {
+            // 25° limit to ensure maneuverability if airspeed estimate is wrong
+            lf_roll_limit_deg = 25;
         }
-        nav_roll_cd = constrain_int32(nav_roll_cd, -roll_limit, roll_limit);
-        roll_limit_cd = MIN(roll_limit_cd, roll_limit);
-    }    
+    } else if (max_load_factor < aerodynamic_load_factor) {
+        // the demanded nav_roll would take us past the aerodynamic
+        // load limit. Limit our roll to a bank angle that will keep
+        // the load within what the airframe can handle.
+        lf_roll_limit_deg = degrees(acosf(1.0f / max_load_factor));
+
+        // unless enforcing full limits, allow at least 25 degrees of roll to
+        // ensure the aircraft can be manoeuvered with a bad airspeed estimate.
+        // At 25 degrees the load factor is 1.1 (10%)
+        if (!enforce_full_roll_limit && lf_roll_limit_deg < 25) {
+            lf_roll_limit_deg = 25;
+        }
+
+        // always allow at least the wings level threshold to prevent flyaways
+        if (lf_roll_limit_deg < level_roll_limit_deg) {
+            lf_roll_limit_deg = level_roll_limit_deg;
+        }
+    }
+
+    nav_roll_cd = constrain_int32(nav_roll_cd, -lf_roll_limit_deg * 100, lf_roll_limit_deg * 100);
+    roll_limit_cd = MIN(roll_limit_cd, lf_roll_limit_deg * 100);
 }

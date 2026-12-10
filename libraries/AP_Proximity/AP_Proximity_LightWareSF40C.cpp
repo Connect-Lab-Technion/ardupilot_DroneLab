@@ -13,9 +13,12 @@
    along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "AP_Proximity_config.h"
+
+#if AP_PROXIMITY_LIGHTWARE_SF40C_ENABLED
+
 #include "AP_Proximity_LightWareSF40C.h"
 
-#if HAL_PROXIMITY_ENABLED
 #include <AP_Common/AP_Common.h>
 #include <AP_HAL/AP_HAL.h>
 #include <AP_HAL/utility/sparse-endian.h>
@@ -309,8 +312,8 @@ void AP_Proximity_LightWareSF40C::process_message()
         const float angle_inc_deg = (1.0f / point_total) * 360.0f;
         const float angle_sign = (params.orientation == 1) ? -1.0f : 1.0f;
         const float angle_correction = params.yaw_correction;
-        const uint16_t dist_min_cm = distance_min() * 100;
-        const uint16_t dist_max_cm = distance_max() * 100;
+        const uint16_t dist_min_cm = distance_min_m() * 100;
+        const uint16_t dist_max_cm = distance_max_m() * 100;
 
         // mini sectors are used to combine several readings together
         uint8_t combined_count = 0;
@@ -421,4 +424,4 @@ uint16_t AP_Proximity_LightWareSF40C::buff_to_uint16(uint8_t b0, uint8_t b1) con
     return leval;
 }
 
-#endif // HAL_PROXIMITY_ENABLED
+#endif // AP_PROXIMITY_LIGHTWARE_SF40C_ENABLED

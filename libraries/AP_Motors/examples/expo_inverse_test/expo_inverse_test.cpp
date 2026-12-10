@@ -44,7 +44,7 @@ public:
     void output_to_motors() override {};
 
     // helper function to allow setting of expo
-    void set_expo(float v) { _thrust_curve_expo.set(v); }
+    void set_expo(float v) { thr_lin.curve_expo.set(v); }
 
 };
 
@@ -66,7 +66,7 @@ void setup(void)
     float max_diff_expo = 0;
 
     float expo = -1.0;
-    motors.set_dt(1);
+    motors.set_dt_s(1);
     while (expo < 1.0+expo_step*0.5) {
         hal.console->printf("expo: %0.4f\n",expo);
         motors.set_expo(expo);
@@ -74,7 +74,7 @@ void setup(void)
         float throttle = 0.0;
         while (throttle < 1.0+throttle_step*0.5) {
 
-            const float throttle_out = motors.actuator_to_thrust(motors.thrust_to_actuator(throttle));
+            const float throttle_out = motors.thr_lin.actuator_to_thrust(motors.thr_lin.thrust_to_actuator(throttle));
             const double diff = fabsf(throttle_out - throttle);
             if (diff > max_diff) {
                 max_diff_throttle = throttle;

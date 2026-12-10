@@ -1,5 +1,6 @@
-#!/usr/bin/env python
 # encoding: utf-8
+
+# flake8: noqa
 
 import fnmatch
 import sys
@@ -7,13 +8,13 @@ import sys
 try:
     import em
 except ImportError:
-    print("you need to install empy with 'python -m pip install empy==3.3.4'")
+    print("you need to install empy with 'python3 -m pip install empy==3.3.4'")
     sys.exit(1)
 
 try:
     import pexpect
 except ImportError:
-    print("you need to install pexpect with 'python -m pip install pexpect'")
+    print("you need to install pexpect with 'python3 -m pip install pexpect'")
     sys.exit(1)
     
 
@@ -38,11 +39,14 @@ def build(bld):
                      'AP_BoardConfig',
                      'AP_BattMonitor',
                      'AP_CANManager',
+                     'AP_KDECAN',
                      'AP_Param',
                      'StorageManager',
                      'AP_FlashStorage',
                      'AP_RAMTRON',
                      'AP_GPS',
+                     'AP_GSOF',
+                     'AP_Networking',
                      'AP_SerialManager',
                      'AP_RTC',
                      'AP_Compass',
@@ -51,6 +55,7 @@ def build(bld):
                      'Filter',
                      'AP_InternalError',
                      'AP_Airspeed',
+                     'AP_LightWareSerial',
                      'AP_RangeFinder',
                      'AP_ROMFS',
                      'AP_TemperatureSensor',
@@ -68,14 +73,29 @@ def build(bld):
                      'AP_Stats',
                      'AP_EFI',
                      'AP_CheckFirmware',
+                     'AP_RPM',
                      'AP_Proximity',
+                     'AP_RCProtocol',
+                     'AP_AHRS',
+                     'AP_Terrain',
+                     'AP_Torqeedo',
+                     'AP_Volz_Protocol',
+                     'AP_SBusOut',
+                     'AP_RobotisServo',
+                     'AP_FETtecOneWire',
+                     'GCS_MAVLink',
+                     'AP_Relay',
+                     'AP_MultiHeap',
+                     'AP_DAC',
+                     'AP_Servo_Telem',
                      ]
+
     bld.ap_stlib(
         name= 'AP_Periph_libs',
         dynamic_source='modules/DroneCAN/libcanard/dsdlc_generated/src/**.c',
         ap_vehicle='AP_Periph',
         ap_libraries= libraries,
-        use='dronecan',
+        use=['dronecan'],
         exclude_src=[
             'libraries/AP_HAL_ChibiOS/Storage.cpp'
         ]
@@ -84,7 +104,7 @@ def build(bld):
     # build external libcanard library
     bld.stlib(source='../../modules/DroneCAN/libcanard/canard.c',
               name='libcanard',
-              use='dronecan',
+              use=['dronecan'],
               target='libcanard')
 
     bld.ap_program(

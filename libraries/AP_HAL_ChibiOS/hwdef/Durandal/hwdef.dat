@@ -11,13 +11,11 @@ USB_VENDOR 0x3162 # ONLY FOR USE BY Holybro
 USB_PRODUCT 0x004B
 USB_STRING_MANUFACTURER "Holybro"
 
-# board ID for firmware load
-APJ_BOARD_ID 139
+# board ID. See Tools/AP_Bootloader/board_types.txt
+APJ_BOARD_ID AP_HW_DURANDAL
 
 FLASH_SIZE_KB 2048
 
-# with 2M flash we can afford to optimize for speed
-env OPTIMIZE -O2
 
 # bootloader takes first sector
 FLASH_RESERVE_START_KB 128
@@ -25,15 +23,6 @@ FLASH_RESERVE_START_KB 128
 
 # order of UARTs (and USB)
 SERIAL_ORDER OTG1 USART2 USART3 USART1 UART4 USART6 UART7 OTG2
-
-# default the 2nd interface to MAVLink2 until MissionPlanner updates drivers
-define HAL_OTG2_PROTOCOL SerialProtocol_MAVLink2
-
-define HAL_STORAGE_SIZE 32768
-
-define CONFIG_HAL_BOARD_SUBTYPE HAL_BOARD_SUBTYPE_CHIBIOS_FMUV5
-define HAL_CHIBIOS_ARCH_FMUV5 1
-define BOARD_TYPE_DEFAULT 24
 
 # now we define the pins that USB is connected on
 PA11 OTG_FS_DM OTG1
@@ -112,11 +101,9 @@ define HAL_I2C_INTERNAL_MASK 1
 # enable pins
 PE3 VDD_3V3_SENSORS_EN OUTPUT LOW
 
-# start peripheral power off, then enable after init
-# this prevents a problem with radios that use RTS for
-# bootloader hold
-PF12 nVDD_5V_HIPOWER_EN OUTPUT HIGH
-PG4  nVDD_5V_PERIPH_EN OUTPUT HIGH
+# start peripheral power on
+PF12 nVDD_5V_HIPOWER_EN OUTPUT LOW
+PG4  nVDD_5V_PERIPH_EN OUTPUT LOW
 
 PG5  VDD_5V_RC_EN OUTPUT HIGH
 PG6  VDD_5V_WIFI_EN OUTPUT HIGH
@@ -303,11 +290,11 @@ PC6 LED_GREEN OUTPUT GPIO(91) LOW
 PC7 LED_BLUE OUTPUT GPIO(92) HIGH
 
 # setup for BoardLED2
+define AP_NOTIFY_GPIO_LED_2_ENABLED 1
 define HAL_GPIO_A_LED_PIN 90
 define HAL_GPIO_B_LED_PIN 92
-define HAL_GPIO_LED_ON 0
 
-# enable RAMTROM parameter storage
+# enable RAMTRON parameter storage
 define HAL_STORAGE_SIZE 32768
 define HAL_WITH_RAMTRON 1
 
@@ -315,15 +302,22 @@ define HAL_WITH_RAMTRON 1
 define HAL_HAVE_SAFETY_SWITCH 1
 
 # one baro
-BARO MS56XX SPI:ms5611
+BARO MS5611 SPI:ms5611
 
 define HAL_COMPASS_AUTO_ROT_DEFAULT 2
 
+# IS8310 compasses:
+COMPASS IST8310 I2C:ALL_EXTERNAL:0x0E true ROTATION_ROLL_180_YAW_90
+COMPASS IST8310 I2C:ALL_INTERNAL:0x0E false ROTATION_ROLL_180_YAW_90
+
+define AP_COMPASS_PROBING_ENABLED 1
+
+# don't probe for IS8310 on external buses.  For some reason.
+define AP_COMPASS_IST8310_INTERNAL_BUS_PROBING_ENABLED 0
+define AP_COMPASS_IST8310_EXTERNAL_BUS_PROBING_ENABLED 0
+
 # enable FAT filesystem support (needs a microSD defined via SDMMC)
 define HAL_OS_FATFS_IO 1
-
-define HAL_BOARD_LOG_DIRECTORY "/APM/LOGS"
-define HAL_BOARD_TERRAIN_DIRECTORY "/APM/TERRAIN"
 
 ROMFS io_firmware.bin Tools/IO_Firmware/iofirmware_lowpolh.bin
 
@@ -353,3 +347,7 @@ define HAL_ADSB_SAGETECH_MXS_ENABLED HAL_ADSB_ENABLED
 # note that if firmware is build with --secure-bl then DFU is
 # disabled
 ENABLE_DFU_BOOT 1
+
+# enable support for dshot on iomcu
+ROMFS io_firmware_dshot.bin Tools/IO_Firmware/iofirmware_dshot_lowpolh.bin
+define HAL_WITH_IO_MCU_DSHOT 1

@@ -13,14 +13,11 @@
    along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "AP_Proximity_config.h"
+
+#if AP_PROXIMITY_AIRSIMSITL_ENABLED
+
 #include "AP_Proximity_AirSimSITL.h"
-
-#if HAL_PROXIMITY_ENABLED
-#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
-#include <AP_HAL/AP_HAL.h>
-#include <stdio.h>
-
-extern const AP_HAL::HAL& hal;
 
 #define PROXIMITY_MAX_RANGE 100.0f
 #define PROXIMITY_ACCURACY  0.1f        // minimum distance (in meters) between objects sent to object database
@@ -40,7 +37,7 @@ void AP_Proximity_AirSimSITL::update(void)
     frontend.boundary.reset();
 
     // precalculate sq of min distance
-    const float distance_min_sq = sq(distance_min());
+    const float distance_min_sq = sq(distance_min_m());
 
     // variables used to reduce data sent to object database
     const float accuracy_sq = sq(PROXIMITY_ACCURACY);
@@ -81,12 +78,12 @@ void AP_Proximity_AirSimSITL::update(void)
 }
 
 // get maximum and minimum distances (in meters) of primary sensor
-float AP_Proximity_AirSimSITL::distance_max() const
+float AP_Proximity_AirSimSITL::distance_max_m() const
 {
     return PROXIMITY_MAX_RANGE;
 }
 
-float AP_Proximity_AirSimSITL::distance_min() const
+float AP_Proximity_AirSimSITL::distance_min_m() const
 {
     return 0.0f;
 }
@@ -98,6 +95,4 @@ bool AP_Proximity_AirSimSITL::get_upward_distance(float &distance) const
     return false;
 }
 
-#endif // CONFIG_HAL_BOARD == HAL_BOARD_SITL
-
-#endif // HAL_PROXIMITY_ENABLED
+#endif // AP_PROXIMITY_AIRSIMSITL_ENABLED

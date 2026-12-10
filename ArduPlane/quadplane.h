@@ -26,6 +26,7 @@
 #include "tailsitter.h"
 #include "tiltrotor.h"
 #include "transition.h"
+#include "VTOL_Assist.h"
 
 /*
   QuadPlane specific functionality
@@ -45,8 +46,10 @@ public:
     friend class Tiltrotor;
     friend class SLT_Transition;
     friend class Tailsitter_Transition;
+    friend class VTOL_Assist;
 
     friend class Mode;
+    friend class ModeManual;
     friend class ModeAuto;
     friend class ModeRTL;
     friend class ModeAvoidADSB;
@@ -59,7 +62,9 @@ public:
     friend class ModeQAutotune;
     friend class ModeQAcro;
     friend class ModeLoiterAltQLand;
-    
+    friend class ModeAutoLand;
+    friend class AP_SystemID;
+
     QuadPlane(AP_AHRS &_ahrs);
 
     static QuadPlane *get_singleton() {
@@ -72,6 +77,13 @@ public:
 
     void control_auto(void);
     bool setup(void);
+
+    enum class ThrustType : uint8_t {
+        SLT=0, // Traditional quadplane, with a pusher motor and independent multicopter lift.
+        TAILSITTER,
+        TILTROTOR,
+    };
+    ThrustType get_thrust_type(void) {return thrust_type;}
 
     void vtol_position_controller(void);
     void setup_target_position(void);
@@ -100,10 +112,7 @@ public:
     // abort landing, only valid when in a VTOL landing descent
     bool abort_landing(void);
 
-    /*
-      return true if we are in a transition to fwd flight from hover
-    */
-    bool in_transition(void) const;
+    bool in_frwd_transition(void) const;
 
     bool handle_do_vtol_transition(enum MAV_VTOL_STATE state) const;
 
@@ -140,7 +149,7 @@ public:
     // is throttle controlled landing descent active?
     bool thr_ctrl_land;
 
-    uint16_t get_pilot_velocity_z_max_dn() const;
+    uint16_t get_pilot_velocity_z_max_dn_m() const;
     
     struct PACKED log_QControl_Tuning {
         LOG_PACKET_HEADER;
@@ -155,19 +164,11 @@ public:
         int16_t  target_climb_rate;
         int16_t  climb_rate;
         float    throttle_mix;
-        float    speed_scaler;
         uint8_t  transition_state;
         uint8_t  assist;
     };
 
     MAV_TYPE get_mav_type(void) const;
-
-    enum Q_ASSIST_STATE_ENUM {
-        Q_ASSIST_DISABLED,
-        Q_ASSIST_ENABLED,
-        Q_ASSIST_FORCE,
-    };
-    void set_q_assist_state(Q_ASSIST_STATE_ENUM state) {q_assist_state = state;};
 
     // called when we change mode (for any mode, not just Q modes)
     void mode_enter(void);
@@ -180,22 +181,30 @@ public:
      */
     bool in_vtol_land_descent(void) const;
 
+    // Should we allow stick mixing from the pilot
+    bool allow_stick_mixing() const;
+
     /*
       should we disable the TECS controller?
       only called when in an auto-throttle mode
      */
     bool should_disable_TECS() const;
 
+    // Get pilot throttle input with deadzone, this will return 50% throttle in failsafe!
+    float get_throttle_input() const;
+
+    void Log_Write_AttRate();
+
 private:
     AP_AHRS &ahrs;
-
-    // key aircraft parameters passed to multiple libraries
-    AP_MultiCopter aparm;
 
     AP_InertialNav inertial_nav{ahrs};
 
     AP_Enum<AP_Motors::motor_frame_class> frame_class;
     AP_Enum<AP_Motors::motor_frame_type> frame_type;
+
+    // Types of different "quadplane" configurations.
+    ThrustType thrust_type;
 
     // Initialise motors to allow passing it to tailsitter in its constructor
     AP_MotorsMulticopter *motors = nullptr;
@@ -207,11 +216,11 @@ private:
     AC_Loiter *loiter_nav;
     
     // maximum vertical velocity the pilot may request
-    AP_Int16 pilot_velocity_z_max_up;
-    AP_Int16 pilot_velocity_z_max_dn;
+    AP_Float pilot_speed_z_max_up_ms;
+    AP_Float pilot_speed_z_max_dn_ms;
 
     // vertical acceleration the pilot may request
-    AP_Int16 pilot_accel_z;
+    AP_Float pilot_accel_z_mss;
 
     // air mode state: OFF, ON, ASSISTED_FLIGHT_ONLY
     AirMode air_mode;
@@ -226,12 +235,6 @@ private:
     // return true if airmode should be active
     bool air_mode_active() const;
 
-    // check for quadplane assistance needed
-    bool should_assist(float aspeed, bool have_airspeed);
-
-    // update transition handling
-    void update_transition(void);
-
     // check for an EKF yaw reset
     void check_yaw_reset(void);
     
@@ -242,7 +245,7 @@ private:
     void hold_stabilize(float throttle_in);
 
     // set climb rate in position controller
-    void set_climb_rate_cms(float target_climb_rate_cms);
+    void set_climb_rate_ms(float target_climb_rate_ms);
 
     // get pilot desired yaw rate in cd/s
     float get_pilot_input_yaw_rate_cds(void) const;
@@ -276,13 +279,13 @@ private:
     float assist_climb_rate_cms(void) const;
 
     // calculate desired yaw rate for assistance
-    float desired_auto_yaw_rate_cds(void) const;
+    float desired_auto_yaw_rate_cds(bool body_frame = false) const;
 
     bool should_relax(void);
     void motors_output(bool run_rate_controller = true);
     void Log_Write_QControl_Tuning();
     void log_QPOS(void);
-    float landing_descent_rate_cms(float height_above_ground);
+    float landing_descent_rate_ms(float height_above_ground_m);
     
     // setup correct aux channels for frame class
     void setup_default_channels(uint8_t num_motors);
@@ -293,24 +296,24 @@ private:
     void update_throttle_suppression(void);
 
     void run_z_controller(void);
-    void run_xy_controller(float accel_limit=0.0);
+    void run_xy_controller(float accel_limit_mss = 0.0);
 
     void setup_defaults(void);
 
     // calculate a stopping distance for fixed-wing to vtol transitions
-    float stopping_distance(float ground_speed_squared) const;
+    float stopping_distance_m(float ground_speed_squared_m) const;
     float accel_needed(float stop_distance, float ground_speed_squared) const;
-    float stopping_distance(void);
+    float stopping_distance_m(void);
 
     // distance below which we don't do approach, based on stopping
     // distance for cruise speed
-    float transition_threshold(void);
+    float transition_threshold_m(void);
 
     AP_Int16 transition_time_ms;
     AP_Int16 back_trans_pitch_limit_ms;
 
     // transition deceleration, m/s/s
-    AP_Float transition_decel;
+    AP_Float transition_decel_mss;
 
     // transition failure handling
     struct TRANS_FAIL {
@@ -329,33 +332,23 @@ private:
     float _last_ahrs_trim_pitch;
 
     // fw landing approach radius
-    AP_Float fw_land_approach_radius;
+    AP_Float fw_land_approach_radius_m;
 
     AP_Int16 rc_speed;
 
-    // speed below which quad assistance is given
-    AP_Float assist_speed;
+    // VTOL assistance in a forward flight mode
+    VTOL_Assist assist {*this};
 
-    // angular error at which quad assistance is given
-    AP_Int8 assist_angle;
-    uint32_t angle_error_start_ms;
-    AP_Float assist_delay;
-
-    // altitude to trigger assistance
-    AP_Int16 assist_alt;
-    uint32_t alt_error_start_ms;
-    bool in_alt_assist;
-
-    // landing speed in cm/s
-    AP_Int16 land_speed_cms;
+    // landing speed in m/s
+    AP_Float land_final_speed_ms;
 
     // QRTL start altitude, meters
-    AP_Int16 qrtl_alt;
-    AP_Int16 qrtl_alt_min;
+    AP_Int16 qrtl_alt_m;
+    AP_Int16 qrtl_alt_min_m;
     
     // alt to switch to QLAND_FINAL
-    AP_Float land_final_alt;
-    AP_Float vel_forward_alt_cutoff;
+    AP_Float land_final_alt_m;
+    AP_Float vel_forward_alt_cutoff_m;
     
     AP_Int8 enable;
     AP_Int8 transition_pitch_max;
@@ -394,6 +387,35 @@ private:
     AP_Float acro_pitch_rate;
     AP_Float acro_yaw_rate;
 
+    // gain from forward acceleration to forward throttle
+    AP_Float q_fwd_thr_gain;
+
+    // limit applied to forward pitch to prevent wing producing negative lift
+    AP_Float q_fwd_pitch_lim;
+
+    // limit applied to back pitch to prevent wing producing excessive lift
+    AP_Float q_bck_pitch_lim;
+
+    // which fwd throttle handling method is active
+    enum class ActiveFwdThr : uint8_t {
+        NONE = 0,
+        OLD  = 1,
+        NEW  = 2,
+    };
+    // override with AUX function
+    bool vfwd_enable_active;
+    
+    // specifies when the feature controlled by q_fwd_thr_gain and q_fwd_pitch_lim is used
+    enum class FwdThrUse : uint8_t {
+        OFF     = 0,
+        POSCTRL = 1,
+        ALL     = 2,
+    };
+    AP_Enum<FwdThrUse> q_fwd_thr_use;
+
+    // return which vfwd method to use
+    ActiveFwdThr get_vfwd_method(void) const;
+
     // time we last got an EKF yaw reset
     uint32_t ekfYawReset_ms;
 
@@ -410,6 +432,11 @@ private:
 
     Location last_auto_target;
 
+    float q_fwd_throttle; // forward throttle used in q modes
+    float q_fwd_pitch_lim_cd; // forward pitch limit applied when using q_fwd_throttle
+    float q_bck_pitch_lim_cd; // backward pitch limit applied when using Q_BCK_PIT_LIM
+    uint32_t q_pitch_limit_update_ms; // last time the backward pitch limit was updated
+
     // when did we last run the attitude controller?
     uint32_t last_att_control_ms;
 
@@ -417,16 +444,13 @@ private:
     Transition *transition = nullptr;
 
     // true when waiting for pilot throttle
-    bool throttle_wait:1;
+    bool throttle_wait;
 
     // true when quad is assisting a fixed wing mode
-    bool assisted_flight:1;
-
-    // true when in angle assist
-    bool in_angle_assist:1;
+    bool assisted_flight;
 
     // are we in a guided takeoff?
-    bool guided_takeoff:1;
+    bool guided_takeoff;
 
     /* if we arm in guided mode when we arm then go into a "waiting
        for takeoff command" state. In this state we are waiting for
@@ -459,7 +483,7 @@ private:
         float vpos_start_m;
 
         // landing detection threshold in meters
-        AP_Float detect_alt_change;
+        AP_Float detect_alt_change_m;
     } landing_detect;
 
     // throttle mix acceleration filter
@@ -488,26 +512,26 @@ private:
         uint32_t time_since_state_start_ms() const {
             return AP_HAL::millis() - last_state_change_ms;
         }
-        Vector3p target_cm;
-        Vector2f xy_correction;
-        Vector3f target_vel_cms;
-        bool slow_descent:1;
+        Vector3p target_ned_m;
+        Vector2f correction_ne_m;
+        Vector3f target_vel_ms;
+        bool slow_descent;
         bool pilot_correction_active;
         bool pilot_correction_done;
         uint32_t thrust_loss_start_ms;
         uint32_t last_log_ms;
         bool reached_wp_speed;
         uint32_t last_run_ms;
-        float pos1_speed_limit;
+        float pos1_speed_limit_ms;
         bool done_accel_init;
-        Vector2f velocity_match;
+        Vector2f velocity_match_ms;
         uint32_t last_velocity_match_ms;
-        float target_speed;
-        float target_accel;
+        float target_speed_ms;
+        float target_accel_mss;
         uint32_t last_pos_reset_ms;
         bool overshoot;
 
-        float override_descent_rate;
+        float override_descent_rate_ms;
         uint32_t last_override_descent_ms;
     private:
         uint32_t last_state_change_ms;
@@ -524,8 +548,8 @@ private:
         uint8_t motor_count;          // number of motors to cycle
     } motor_test;
 
-    // time of last control log message
-    uint32_t last_ctrl_log_ms;
+    // time of last MOTB log message
+    uint32_t last_motb_log_ms;
 
     // time of last QTUN log message
     uint32_t last_qtun_log_ms;
@@ -546,7 +570,7 @@ private:
     uint32_t last_pidz_active_ms;
     uint32_t last_pidz_init_ms;
 
-    // throttle scailing for vectored motors in FW flighy
+    // throttle scaling for vectored motors in FW flight
     float FW_vector_throttle_scaling(void);
 
     void afs_terminate(void);
@@ -557,7 +581,7 @@ private:
 
     // additional options
     AP_Int32 options;
-    enum class OPTION {
+    enum class Option {
         LEVEL_TRANSITION=(1<<0),
         ALLOW_FW_TAKEOFF=(1<<1),
         ALLOW_FW_LAND=(1<<2),
@@ -580,30 +604,45 @@ private:
         TRANS_FAIL_TO_FW=(1<<19),
         FS_RTL=(1<<20),
         DISARMED_TILT_UP=(1<<21),
+        SCALE_FF_ANGLE_P=(1<<22),
     };
-    bool option_is_set(OPTION option) const {
+    bool option_is_set(Option option) const {
         return (options.get() & int32_t(option)) != 0;
     }
 
+    // minimum distance to be from destination to use approach logic
+    AP_Float approach_distance_m;
+
     AP_Float takeoff_failure_scalar;
-    AP_Float maximum_takeoff_airspeed;
+    AP_Float maximum_takeoff_airspeed_ms;
     uint32_t takeoff_start_time_ms;
     uint32_t takeoff_time_limit_ms;
-    uint32_t rudder_takeoff_warn_ms;
 
-    float last_land_final_agl;
+    float last_land_final_agl_m;
 
     // AHRS alt for land abort and package place, meters
-    float land_descend_start_alt;
+    float land_descend_start_alt_m;
+
+#if HAL_WITH_ESC_TELEM
+    // optionally block auto takeoff until all motors are spinning as expected
+    AP_Int16 takeoff_rpm_min;
+    AP_Int16 takeoff_rpm_max;
+#endif
 
     // min alt for navigation in takeoff
-    AP_Float takeoff_navalt_min;
+    AP_Float takeoff_navalt_min_m;
     uint32_t takeoff_last_run_ms;
-    float takeoff_start_alt;
+    float takeoff_start_alt_m;
 
     // oneshot with duration ARMING_DELAY_MS used by quadplane to delay spoolup after arming:
     // ignored unless OPTION_DELAY_ARMING or OPTION_TILT_DISARMED is set
     bool delay_arming;
+
+    // should we force use of fixed wing controller for attitude upset recovery?
+    bool force_fw_control_recovery;
+
+    // are we in spin recovery?
+    bool in_spin_recovery;
 
     /*
       return true if current mission item is a vtol takeoff
@@ -648,9 +687,6 @@ private:
     // returns true if the vehicle should currently be doing a spiral landing
     bool landing_with_fixed_wing_spiral_approach(void) const;
 
-    // Q assist state, can be enabled, disabled or force. Default to enabled
-    Q_ASSIST_STATE_ENUM q_assist_state = Q_ASSIST_STATE_ENUM::Q_ASSIST_ENABLED;
-
     /*
       return true if we should use the fixed wing attitude control loop
      */
@@ -659,7 +695,7 @@ private:
     /*
       get the airspeed for landing approach
      */
-    float get_land_airspeed(void);
+    float get_land_airspeed_ms(void);
 
     /*
       setup for landing approach
@@ -670,12 +706,12 @@ private:
       calculate our closing velocity vector on the landing
       point. Takes account of the landing point having a velocity
      */
-    Vector2f landing_closing_velocity();
+    Vector2f landing_closing_velocity_NE_ms();
 
     /*
       calculate our desired closing velocity vector on the landing point.
     */
-    Vector2f landing_desired_closing_velocity();
+    Vector2f landing_desired_closing_velocity_NE_ms();
 
     /*
       change spool state, providing easy hook for catching changes in debug
@@ -683,7 +719,12 @@ private:
     void set_desired_spool_state(AP_Motors::DesiredSpoolState state);
 
     /*
-      get a scaled Q_WP_SPEED based on direction of movement
+      limit forward pitch demand if using rotor tilt or forward flight motor to provide forward acceleration.
+     */
+    void assign_tilt_to_fwd_thr(void);
+
+    /*
+      get a scaled Q_WP_SPD based on direction of movement
      */
     float get_scaled_wp_speed(float target_bearing_deg) const;
 
@@ -692,6 +733,11 @@ private:
      */
     void setup_rp_fw_angle_gains(void);
 
+    /*
+      return true if forward throttle from forward_throttle_pct() should be used
+     */
+    bool allow_forward_throttle_in_vtol_mode() const;
+
 public:
     void motor_test_output();
     MAV_RESULT mavlink_motor_test_start(mavlink_channel_t chan, uint8_t motor_seq, uint8_t throttle_type,
@@ -699,6 +745,25 @@ public:
                                         uint8_t motor_count);
 private:
     void motor_test_stop();
+
+    // check for loss of thrust and trigger thrust boost in motors library
+    void thrust_loss_check(bool reset);
+
+    // Thrust loss variables
+    struct ThrustLoss {
+        // number of iterations vehicle may have lost thrust
+        uint16_t counter;
+
+        // Options parameter and helper
+        AP_Int32 options;
+        enum class Option {
+            DISABLED = (1<<0),
+            VTOL_ONLY = (1<<1),
+        };
+        bool option_is_set(Option option) const {
+            return (options.get() & int32_t(option)) != 0;
+        }
+    } thrust_loss;
 
     static QuadPlane *_singleton;
 };

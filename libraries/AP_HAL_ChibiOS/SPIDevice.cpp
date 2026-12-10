@@ -18,7 +18,6 @@
 
 #include <AP_HAL/AP_HAL.h>
 #include <AP_Math/AP_Math.h>
-#include <AP_HAL/utility/OwnPtr.h>
 #include <AP_InternalError/AP_InternalError.h>
 #include "Util.h"
 #include "Scheduler.h"
@@ -67,8 +66,8 @@ static const uint32_t bus_clocks[6] = {
 static const struct SPIDriverInfo {
     SPIDriver *driver;
     uint8_t busid; // used for device IDs in parameters
-    uint8_t dma_channel_rx;
     uint8_t dma_channel_tx;
+    uint8_t dma_channel_rx;
     ioline_t sck_line;
 } spi_devices[] = { HAL_SPI_BUS_LIST };
 
@@ -82,8 +81,8 @@ SPIBus::SPIBus(uint8_t _bus) :
     chMtxObjectInit(&dma_lock);
 
     // allow for sharing of DMA channels with other peripherals
-    dma_handle = new Shared_DMA(spi_devices[bus].dma_channel_rx,
-                                spi_devices[bus].dma_channel_tx,
+    dma_handle = NEW_NOTHROW Shared_DMA(spi_devices[bus].dma_channel_tx,
+                                spi_devices[bus].dma_channel_rx,
                                 FUNCTOR_BIND_MEMBER(&SPIBus::dma_allocate, void, Shared_DMA *),
                                 FUNCTOR_BIND_MEMBER(&SPIBus::dma_deallocate, void, Shared_DMA *));
 
@@ -293,6 +292,7 @@ bool SPIDevice::transfer(const uint8_t *send, uint32_t send_len,
     if (!bus.semaphore.check_owner()) {
         return false;
     }
+    // callers should prefer transfer_fullduplex() to relying on this semantic
     if ((send_len == recv_len && send == recv) || !send || !recv) {
         // simplest cases, needed for DMA
         return do_transfer(send, recv, recv_len?recv_len:send_len);
@@ -323,6 +323,14 @@ bool SPIDevice::transfer_fullduplex(const uint8_t *send, uint8_t *recv, uint32_t
         memcpy(recv, buf, len);
     }
     return ret;
+}
+
+bool SPIDevice::transfer_fullduplex(uint8_t *send_recv, uint32_t len)
+{
+    if (!bus.semaphore.check_owner()) {
+        return false;
+    }
+    return do_transfer(send_recv, send_recv, len);
 }
 
 AP_HAL::Semaphore *SPIDevice::get_semaphore()
@@ -359,7 +367,7 @@ void SPIBus::stop_peripheral(void)
         // Clock polarity is 1, so we need to set the clock line high before spi reset
         palSetLine(sbus.sck_line);
     }
-    palSetLineMode(sbus.sck_line, PAL_MODE_OUTPUT_PUSHPULL);
+    stm32_set_line_mode(sbus.sck_line, PAL_MODE_OUTPUT_PUSHPULL);
 #endif
     spiStop(sbus.driver);
     spi_started = false;
@@ -378,7 +386,7 @@ void SPIBus::start_peripheral(void)
     spiStart(spi_devices[bus].driver, &spicfg);
 #if HAL_SPI_SCK_SAVE_RESTORE
     // restore sck pin mode from stop_peripheral()
-    palSetLineMode(spi_devices[bus].sck_line, sck_mode);
+    stm32_set_line_mode(spi_devices[bus].sck_line, sck_mode);
 #endif
     spi_started = true;
 }
@@ -407,9 +415,9 @@ bool SPIDevice::acquire_bus(bool set, bool skip_cs)
     } else {
         bus.dma_handle->lock();
         spiAcquireBus(spi_devices[device_desc.bus].driver);              /* Acquire ownership of the bus.    */
-        bus.spicfg.end_cb = nullptr;
         bus.spicfg.ssport = PAL_PORT(device_desc.pal_line);
         bus.spicfg.sspad = PAL_PAD(device_desc.pal_line);
+        bus.spicfg.end_cb = nullptr;
 #if defined(STM32H7)
         bus.spicfg.cfg1 = freq_flag;
         bus.spicfg.cfg2 = device_desc.mode;
@@ -445,8 +453,8 @@ bool SPIDevice::set_chip_select(bool set) {
 /*
   return a SPIDevice given a string device name
  */
-AP_HAL::OwnPtr<AP_HAL::SPIDevice>
-SPIDeviceManager::get_device(const char *name)
+AP_HAL::SPIDevice *
+SPIDeviceManager::get_device_ptr(const char *name)
 {
     /* Find the bus description in the table */
     uint8_t i;
@@ -456,7 +464,7 @@ SPIDeviceManager::get_device(const char *name)
         }
     }
     if (i == ARRAY_SIZE(device_table)) {
-        return AP_HAL::OwnPtr<AP_HAL::SPIDevice>(nullptr);
+        return nullptr;
     }
 
     SPIDesc &desc = device_table[i];
@@ -470,7 +478,7 @@ SPIDeviceManager::get_device(const char *name)
     }
     if (busp == nullptr) {
         // create a new one
-        busp = new SPIBus(desc.bus);
+        busp = NEW_NOTHROW SPIBus(desc.bus);
         if (busp == nullptr) {
             return nullptr;
         }
@@ -480,7 +488,7 @@ SPIDeviceManager::get_device(const char *name)
         buses = busp;
     }
 
-    return AP_HAL::OwnPtr<AP_HAL::SPIDevice>(new SPIDevice(*busp, desc));
+    return NEW_NOTHROW SPIDevice(*busp, desc);
 }
 
 void SPIDeviceManager::set_register_rw_callback(const char* name, AP_HAL::Device::RegisterRWCb cb)

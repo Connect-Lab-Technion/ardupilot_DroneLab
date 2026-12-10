@@ -25,6 +25,7 @@
 #include <AP_HAL_ChibiOS/AP_HAL_ChibiOS_Private.h>
 #include "shared_dma.h"
 #include "sdcard.h"
+#include <sysperf.h>
 #include "hwdef/common/usbcfg.h"
 #include "hwdef/common/stm32_util.h"
 #include "hwdef/common/watchdog.h"
@@ -38,28 +39,38 @@
 
 #include <hwdef.h>
 
-#ifndef HAL_NO_UARTDRIVER
-static HAL_UARTA_DRIVER;
-static HAL_UARTB_DRIVER;
-static HAL_UARTC_DRIVER;
-static HAL_UARTD_DRIVER;
-static HAL_UARTE_DRIVER;
-static HAL_UARTF_DRIVER;
-static HAL_UARTG_DRIVER;
-static HAL_UARTH_DRIVER;
-static HAL_UARTI_DRIVER;
-static HAL_UARTJ_DRIVER;
+#ifndef DEFAULT_SERIAL0_BAUD
+#define SERIAL0_BAUD 115200
 #else
-static Empty::UARTDriver uartADriver;
-static Empty::UARTDriver uartBDriver;
-static Empty::UARTDriver uartCDriver;
-static Empty::UARTDriver uartDDriver;
-static Empty::UARTDriver uartEDriver;
-static Empty::UARTDriver uartFDriver;
-static Empty::UARTDriver uartGDriver;
-static Empty::UARTDriver uartHDriver;
-static Empty::UARTDriver uartIDriver;
-static Empty::UARTDriver uartJDriver;
+#define SERIAL0_BAUD DEFAULT_SERIAL0_BAUD
+#endif
+
+#ifndef HAL_SCHEDULER_LOOP_DELAY_ENABLED
+#define HAL_SCHEDULER_LOOP_DELAY_ENABLED 1
+#endif
+
+#if AP_HAL_UARTDRIVER_ENABLED
+static HAL_SERIAL0_DRIVER;
+static HAL_SERIAL1_DRIVER;
+static HAL_SERIAL2_DRIVER;
+static HAL_SERIAL3_DRIVER;
+static HAL_SERIAL4_DRIVER;
+static HAL_SERIAL5_DRIVER;
+static HAL_SERIAL6_DRIVER;
+static HAL_SERIAL7_DRIVER;
+static HAL_SERIAL8_DRIVER;
+static HAL_SERIAL9_DRIVER;
+#else
+static Empty::UARTDriver serial0Driver;
+static Empty::UARTDriver serial1Driver;
+static Empty::UARTDriver serial2Driver;
+static Empty::UARTDriver serial3Driver;
+static Empty::UARTDriver serial4Driver;
+static Empty::UARTDriver serial5Driver;
+static Empty::UARTDriver serial6Driver;
+static Empty::UARTDriver serial7Driver;
+static Empty::UARTDriver serial8Driver;
+static Empty::UARTDriver serial9Driver;
 #endif
 
 #if HAL_USE_I2C == TRUE && defined(HAL_I2C_DEVICE_LIST)
@@ -104,8 +115,6 @@ static AP_HAL::SIMState xsimstate;
 
 #if HAL_WITH_DSP
 static ChibiOS::DSP dspDriver;
-#else
-static Empty::DSP dspDriver;
 #endif
 
 #ifndef HAL_NO_FLASH_SUPPORT
@@ -118,8 +127,8 @@ static Empty::Flash flashDriver;
 static ChibiOS::CANIface* canDrivers[HAL_NUM_CAN_IFACES];
 #endif
 
-#if HAL_USE_WSPI == TRUE && defined(HAL_QSPI_DEVICE_LIST)
-static ChibiOS::QSPIDeviceManager qspiDeviceManager;
+#if HAL_USE_WSPI == TRUE && defined(HAL_WSPI_DEVICE_LIST)
+static ChibiOS::WSPIDeviceManager wspiDeviceManager;
 #endif
 
 #if HAL_WITH_IO_MCU
@@ -130,26 +139,26 @@ AP_IOMCU iomcu(uart_io);
 
 HAL_ChibiOS::HAL_ChibiOS() :
     AP_HAL::HAL(
-        &uartADriver,
-        &uartBDriver,
-        &uartCDriver,
-        &uartDDriver,
-        &uartEDriver,
-        &uartFDriver,
-        &uartGDriver,
-        &uartHDriver,
-        &uartIDriver,
-        &uartJDriver,
+        &serial0Driver,
+        &serial1Driver,
+        &serial2Driver,
+        &serial3Driver,
+        &serial4Driver,
+        &serial5Driver,
+        &serial6Driver,
+        &serial7Driver,
+        &serial8Driver,
+        &serial9Driver,
         &i2cDeviceManager,
         &spiDeviceManager,
-#if HAL_USE_WSPI == TRUE && defined(HAL_QSPI_DEVICE_LIST)
-        &qspiDeviceManager,
+#if HAL_USE_WSPI == TRUE && defined(HAL_WSPI_DEVICE_LIST)
+        &wspiDeviceManager,
 #else
         nullptr,
 #endif
         &analogIn,
         &storageDriver,
-        &uartADriver,
+        &serial0Driver,
         &gpioDriver,
         &rcinDriver,
         &rcoutDriver,
@@ -160,7 +169,9 @@ HAL_ChibiOS::HAL_ChibiOS() :
 #if AP_SIM_ENABLED
         &xsimstate,
 #endif
+#if HAL_WITH_DSP
         &dspDriver,
+#endif
 #if HAL_NUM_CAN_IFACES
         (AP_HAL::CANIface**)canDrivers
 #else
@@ -196,11 +207,37 @@ thread_t* get_main_thread()
     return daemon_task;
 }
 
+#if AP_BOARDCONFIG_MCU_MEMPROTECT_ENABLED
+#if !defined(STM32H7)
+#error AP_BOARDCONFIG_MCU_MEMPROTECT_ENABLED only available on H7 processors
+#endif  // !defined(STM32H7)
+static void mem_protect_enable()
+{
+    /*
+      enable this on H7 to make writes to the first 1k of RAM on H7
+      produce a hard fault and crash dump
+     */
+    mpuConfigureRegion(MPU_REGION_7,
+                       0x0,
+                       MPU_RASR_ATTR_AP_NA_NA |
+                       MPU_RASR_SIZE_1K |
+                       MPU_RASR_ENABLE);
+    mpuEnable(MPU_CTRL_PRIVDEFENA | MPU_CTRL_ENABLE);
+}
+#endif  // AP_BOARDCONFIG_MCU_MEMPROTECT_ENABLED
+
 static AP_HAL::HAL::Callbacks* g_callbacks;
 
 static void main_loop()
 {
     daemon_task = chThdGetSelfX();
+
+#if AP_CPU_IDLE_STATS_ENABLED && HAL_USE_LOAD_MEASURE
+    if (AP_BoardConfig::use_idle_stats()) {
+        sysInitLoadMeasure();
+        sysStartLoadMeasure();
+    }
+#endif
 
     /*
       switch to high priority for main loop
@@ -219,9 +256,9 @@ static void main_loop()
 
     peripheral_power_enable();
 
-    hal.serial(0)->begin(115200);
+    hal.serial(0)->begin(SERIAL0_BAUD);
 
-#ifdef HAL_SPI_CHECK_CLOCK_FREQ
+#if (HAL_USE_SPI == TRUE) && defined(HAL_SPI_CHECK_CLOCK_FREQ)
     // optional test of SPI clock frequencies
     ChibiOS::SPIDevice::test_clock_freq();
 #endif
@@ -261,11 +298,13 @@ static void main_loop()
 #if !defined(DISABLE_WATCHDOG)
 #ifdef IOMCU_FW
     stm32_watchdog_init();
-#else
+#elif !defined(HAL_BOOTLOADER_BUILD)
+#if !defined(HAL_EARLY_WATCHDOG_INIT)
     // setup watchdog to reset if main loop stops
     if (AP_BoardConfig::watchdog_enabled()) {
         stm32_watchdog_init();
     }
+#endif
 
     if (hal.util->was_watchdog_reset()) {
         INTERNAL_ERROR(AP_InternalError::error_t::watchdog_reset);
@@ -278,16 +317,21 @@ static void main_loop()
     hal.scheduler->set_system_initialized();
 
     thread_running = true;
-    chRegSetThreadName(SKETCHNAME);
+    chRegSetThreadName(AP_BUILD_TARGET_NAME);
 
     /*
       switch to high priority for main loop
      */
     chThdSetPriority(APM_MAIN_PRIORITY);
 
+#if AP_BOARDCONFIG_MCU_MEMPROTECT_ENABLED
+    mem_protect_enable();
+#endif  // AP_BOARDCONFIG_MCU_MEMPROTECT_ENABLED
+
     while (true) {
         g_callbacks->loop();
 
+#if HAL_SCHEDULER_LOOP_DELAY_ENABLED && !APM_BUILD_TYPE(APM_BUILD_Replay)
         /*
           give up 50 microseconds of time if the INS loop hasn't
           called delay_microseconds_boost(), to ensure low priority
@@ -296,7 +340,6 @@ static void main_loop()
           time from the main loop, so we don't need to do it again
           here
          */
-#if !defined(HAL_DISABLE_LOOP_DELAY) && !APM_BUILD_TYPE(APM_BUILD_Replay)
         if (!schedulerInstance.check_called_boost()) {
             hal.scheduler->delay_microseconds(50);
         }
@@ -308,6 +351,10 @@ static void main_loop()
 
 void HAL_ChibiOS::run(int argc, char * const argv[], Callbacks* callbacks) const
 {
+#if defined(HAL_EARLY_WATCHDOG_INIT) && !defined(DISABLE_WATCHDOG)
+    stm32_watchdog_init();
+    stm32_watchdog_pat();
+#endif
     /*
      * System initializations.
      * - ChibiOS HAL initialization, this also initializes the configured device drivers
@@ -315,6 +362,10 @@ void HAL_ChibiOS::run(int argc, char * const argv[], Callbacks* callbacks) const
      * - Kernel initialization, the main() function becomes a thread and the
      *   RTOS is active.
      */
+
+#if AP_SIM_ENABLED
+    AP::sitl()->init();
+#endif  // AP_SIM_ENABLED
 
 #if HAL_USE_SERIAL_USB == TRUE
     usb_initialise();
@@ -338,8 +389,13 @@ void HAL_ChibiOS::run(int argc, char * const argv[], Callbacks* callbacks) const
     main_loop();
 }
 
+static HAL_ChibiOS hal_chibios;
+
 const AP_HAL::HAL& AP_HAL::get_HAL() {
-    static const HAL_ChibiOS hal_chibios;
+    return hal_chibios;
+}
+
+AP_HAL::HAL& AP_HAL::get_HAL_mutable() {
     return hal_chibios;
 }
 

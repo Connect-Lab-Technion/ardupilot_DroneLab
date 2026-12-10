@@ -16,11 +16,17 @@
 /// @file	MAVLink_routing.h
 /// @brief	handle routing of MAVLink packets by sysid/componentid
 
+#include "GCS_config.h"
+
+#if HAL_GCS_ENABLED
+
 #include <stdio.h>
 #include <AP_HAL/AP_HAL.h>
 #include <AP_Common/AP_Common.h>
 #include "GCS.h"
 #include "MAVLink_routing.h"
+
+#include <AP_ADSB/AP_ADSB.h>
 
 extern const AP_HAL::HAL& hal;
 
@@ -88,14 +94,41 @@ detect a reset of the flight controller, which implies a reset of its
 routing table.
 
 */
-bool MAVLink_routing::check_and_forward(GCS_MAVLINK &in_link, const mavlink_message_t &msg)
+bool MAVLink_routing::check_and_forward(uint8_t framing_status,
+                                        GCS_MAVLINK &in_link,
+                                        const mavlink_message_t &msg)
 {
     // handle the case of loopback of our own messages, due to
     // incorrect serial configuration.
     if (msg.sysid == mavlink_system.sysid &&
         msg.compid == mavlink_system.compid) {
-        return true;
+        return false;  // do not process locally
     }
+
+    switch (framing_status) {
+    case MAVLINK_FRAMING_OK:
+        break;
+    case MAVLINK_FRAMING_BAD_CRC:
+        if (in_link.option_enabled(GCS_MAVLINK::Option::FORWARD_BAD_CRC) &&
+            msg.msgid != MAVLINK_MSG_ID_RADIO &&
+            msg.msgid != MAVLINK_MSG_ID_RADIO_STATUS &&
+            msg.msgid != MAVLINK_MSG_ID_ADSB_VEHICLE) {
+            forward(in_link, msg);
+        }
+        return false;  // do not process locally
+    case MAVLINK_FRAMING_BAD_SIGNATURE:
+    default:
+        return false;  // do not process locally
+    }
+
+#if HAL_SOLO_GIMBAL_ENABLED
+    // check if a Gopro is connected. If yes, we allow the routing
+    // of mavlink messages to a private channel (Solo Gimbal case)
+    if (!gopro_status_check && (msg.msgid == MAVLINK_MSG_ID_GOPRO_HEARTBEAT)) {
+       gopro_status_check = true;
+       GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "GoPro in Solo gimbal detected");
+    }
+#endif // HAL_SOLO_GIMBAL_ENABLED
 
     // learn new routes including private channels
     // so that find_mav_type works for all channels
@@ -117,11 +150,30 @@ bool MAVLink_routing::check_and_forward(GCS_MAVLINK &in_link, const mavlink_mess
         return true;
     }
 
-    if (msg.msgid == MAVLINK_MSG_ID_ADSB_VEHICLE) {
-        // ADSB packets are not forwarded, they have their own stream rate
-        return true;
-    }
+    /*
+     * Note that if you are looking at handling routing especially for
+     * certain packets here then you may need to add your message to
+     * the list of IDs we will not forward *even if* the option to
+     * send bad-CRC packets has been set (this is in a switch
+     * statement, above).
+     */
 
+#if HAL_ADSB_ENABLED
+    if (msg.msgid == MAVLINK_MSG_ID_ADSB_VEHICLE) {
+        // if enabled ADSB packets are not forwarded, they have their own stream rate
+        const AP_ADSB *adsb = AP::ADSB();
+        if ((adsb != nullptr) && (adsb->enabled())) {
+            return true;
+        }
+    }
+#endif
+
+    return forward(in_link, msg);
+}
+
+bool MAVLink_routing::forward(GCS_MAVLINK &in_link,
+                              const mavlink_message_t &msg)
+{
     // extract the targets for this packet
     int16_t target_system = -1;
     int16_t target_component = -1;
@@ -135,7 +187,15 @@ bool MAVLink_routing::check_and_forward(GCS_MAVLINK &in_link, const mavlink_mess
     bool process_locally = match_system && match_component;
 
     // don't ever forward data from a private channel
-    if (from_private_channel) {
+    // unless a Gopro camera is connected to a Solo gimbal
+    const bool from_private_channel = in_link.is_private();
+    bool should_process_locally = from_private_channel;
+#if HAL_SOLO_GIMBAL_ENABLED
+    if (gopro_status_check) {
+        should_process_locally = false;
+    }
+#endif
+    if (should_process_locally) {
         return process_locally;
     }
 
@@ -172,7 +232,7 @@ bool MAVLink_routing::check_and_forward(GCS_MAVLINK &in_link, const mavlink_mess
 #if ROUTING_DEBUG
                     ::printf("fwd msg %u from chan %u on chan %u sysid=%d compid=%d\n",
                              msg.msgid,
-                             (unsigned)in_link->get_chan(),
+                             (unsigned)in_link.get_chan(),
                              (unsigned)routes[i].channel,
                              (int)target_system,
                              (int)target_component);
@@ -405,3 +465,4 @@ void MAVLink_routing::get_targets(const mavlink_message_t &msg, int16_t &sysid, 
     }
 }
 
+#endif  // HAL_GCS_ENABLED
