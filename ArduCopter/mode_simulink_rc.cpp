@@ -274,6 +274,9 @@ bool ModeSimulinkRC::init(bool ignore_checks)
 
     gcs().send_text(MAV_SEVERITY_INFO, "M98: motors %u%u%u%u", (unsigned)motor_map[0] + 1, (unsigned)motor_map[1] + 1,
                     (unsigned)motor_map[2] + 1, (unsigned)motor_map[3] + 1);
+    // which generated gains are in this build: the firmware version alone does not tell (board no. 1: 0.75 and 1.00)
+    gcs().send_text(MAV_SEVERITY_INFO, "M98: model gains kp roll %.2f pitch %.2f e-3",
+                    (double)(FCS_model::FCS_model_P.kp_rol * 1000.0), (double)(FCS_model::FCS_model_P.kp_pit * 1000.0));
     return true;
 }
 
