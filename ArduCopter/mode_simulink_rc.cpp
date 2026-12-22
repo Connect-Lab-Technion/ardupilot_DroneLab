@@ -169,13 +169,18 @@ ModeSimulinkRC::ModeSimulinkRC(void) : ModeSimulink()
  */
 static void stick_filter_coeffs(double w, double A[2], double C[2], double B)
 {
-    // zero-order-hold discretisation of w^2 / (s^2 + 2 z w s + w^2) at 400 Hz
-    const double z = M_SQRT1_2, T = 0.0025;
-    const double wd = w * sqrt(1.0 - z * z);
-    const double e = exp(-z * w * T), c = cos(wd * T), q = (z * w / wd) * sin(wd * T);
-    A[0] = 2.0 * e * c;
+    // zero-order-hold discretisation of w^2 / (s^2 + 2 z w s + w^2) at 400 Hz, z = 1/sqrt(2).
+    // With this damping the decay rate and the oscillation frequency are equal, so one small number
+    // x (at most 0.053) gives everything. Power series, because the double-precision maths functions
+    // are not allowed on the flight controller and single precision is too coarse for C
+    const double x = M_SQRT1_2 * w * 0.0025;
+    const double x2 = x * x;
+    const double e = 1 - x + x2 / 2 - x2 * x / 6 + x2 * x2 / 24 - x2 * x2 * x / 120 + x2 * x2 * x2 / 720;   // exp(-x)
+    const double c = 1 - x2 / 2 + x2 * x2 / 24 - x2 * x2 * x2 / 720;                                       // cos(x)
+    const double q = x - x2 * x / 6 + x2 * x2 * x / 120;                                                    // sin(x)
+    A[0] = 2 * e * c;
     A[1] = -e * e;
-    C[0] = (1.0 - e * (c + q)) / B;
+    C[0] = (1 - e * (c + q)) / B;
     C[1] = (e * e + e * (q - c)) / B;
 }
 
@@ -195,8 +200,8 @@ bool ModeSimulinkRC::set_stick_filter(float w)
             double A[2], C[2];
             stick_filter_coeffs(MODEL_FILTER_W, A, C, f[i].B);
             // the firmware is compiled with single-precision constants, so allow for their rounding
-            known = known && fabs(A[0] - f[i].A[0]) < 1e-6 && fabs(A[1] - f[i].A[1]) < 1e-6 &&
-                    fabs(C[0] - f[i].C[0]) < 1e-6 && fabs(C[1] - f[i].C[1]) < 1e-6;
+            known = known && fabsf((float)(A[0] - f[i].A[0])) < 1e-6f && fabsf((float)(A[1] - f[i].A[1])) < 1e-6f &&
+                    fabsf((float)(C[0] - f[i].C[0])) < 1e-6f && fabsf((float)(C[1] - f[i].C[1])) < 1e-6f;
             gen[i][0] = f[i].A[0]; gen[i][1] = f[i].A[1]; gen[i][2] = f[i].C[0]; gen[i][3] = f[i].C[1];
         }
     }
