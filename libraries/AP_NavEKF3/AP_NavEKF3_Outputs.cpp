@@ -107,7 +107,10 @@ bool NavEKF3_core::getHeightControlLimit(float &height) const
             // we really, really shouldn't be here.
             return false;
         }
-        height = MAX(float(_rng->max_distance_orient(ROTATION_PITCH_270)) * 0.7f - 1.0f, 1.0f);
+        // DroneLab patch: the stock limit max*0.7-1.0 (floored at 1.0 m) caps a 2 m rangefinder at 1.0 m.
+        // Use 75% of the rangefinder maximum instead (1.5 m for a 2 m sensor), which still leaves
+        // margin for vehicle tilt and control overshoot before the rangefinder runs out of range.
+        height = float(_rng->max_distance_orient(ROTATION_PITCH_270)) * 0.75f;
 #else
         return false;
 #endif
@@ -147,6 +150,7 @@ void NavEKF3_core::getAccelBias(Vector3f &accelBias) const
         return;
     }
     accelBias = (stateStruct.accel_bias / dtEkfAvg).tofloat();
+    accelBias.z -= float(vibBiasZ);
 }
 
 // return the transformation matrix from XYZ (body) to NED axes

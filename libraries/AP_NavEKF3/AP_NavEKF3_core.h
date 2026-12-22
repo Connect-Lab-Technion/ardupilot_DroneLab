@@ -789,6 +789,10 @@ private:
     void correctDeltaAngle(Vector3F &delAng, ftype delAngDT, uint8_t gyro_index);
     void correctDeltaVelocity(Vector3F &delVel, ftype delVelDT, uint8_t accel_index);
 
+    // update the motor vibration Z accel offset from the current motor RPM
+    void updateVibBiasZ(ftype dtSec);
+    ftype vibBiasZ{0};          // offset removed from Z accel (m/s/s), positive when the sensor reads high upwards
+
     // update IMU delta angle and delta velocity measurements
     void readIMUData(bool startPredictEnabled);
 

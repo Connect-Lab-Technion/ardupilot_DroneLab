@@ -6,6 +6,7 @@
 #include <AP_VisualOdom/AP_VisualOdom.h>
 #include <AP_Logger/AP_Logger.h>
 #include <AP_DAL/AP_DAL.h>
+#include <AP_ESC_Telem/AP_ESC_Telem.h>
 
 // constructor
 NavEKF3_core::NavEKF3_core(NavEKF3 *_frontend, AP_DAL &_dal) :
@@ -731,6 +732,29 @@ void NavEKF3_core::correctDeltaAngle(Vector3F &delAng, ftype delAngDT, uint8_t g
 void NavEKF3_core::correctDeltaVelocity(Vector3F &delVel, ftype delVelDT, uint8_t accel_index)
 {
     delVel -= inactiveBias[accel_index].accel_bias * (delVelDT / dtEkfAvg);
+    // body Z is down, so removing an apparent upward acceleration adds to Z
+    delVel.z += vibBiasZ * delVelDT;
+}
+
+// DroneLab patch: motor vibration offsets the Z accelerometer by an amount that grows
+// with motor speed. The EKF bias state learns it too slowly to follow spool up, which
+// shows as a phantom climb on the ground. Note that ESC telemetry is read directly
+// rather than through AP_DAL, so log replay does not reproduce this correction.
+void NavEKF3_core::updateVibBiasZ(ftype dtSec)
+{
+#if HAL_WITH_ESC_TELEM
+    const ftype perKrpm = frontend->_zVibPerKrpm.get();
+    if (!is_positive(perKrpm)) {
+        vibBiasZ = 0;
+        return;
+    }
+    // zero when the motors are stopped or there is no fresh telemetry
+    const ftype rpm = AP::esc_telem().get_average_motor_rpm();
+    const ftype target = constrain_ftype(perKrpm * rpm * 0.001f, 0.0f, 0.6f);
+    // smooth over telemetry steps and dropouts
+    const ftype tau = 0.2f;
+    vibBiasZ += (target - vibBiasZ) * (dtSec / (tau + dtSec));
+#endif
 }
 
 /*

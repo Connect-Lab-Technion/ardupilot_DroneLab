@@ -744,6 +744,15 @@ const AP_Param::GroupInfo NavEKF3::var_info2[] = {
     // @User: Advanced
     AP_GROUPINFO("OPTIONS",  11, NavEKF3, _options, 0),
 
+    // @Param: ZVIB_KRPM
+    // @DisplayName: Accelerometer Z vibration offset per 1000 RPM
+    // @Description: DroneLab patch. Motor vibration can make the Z accelerometer read high (apparent upward acceleration) by an amount that grows with motor speed. This value times the average motor RPM/1000 from ESC telemetry is removed before the EKF integrates the data, limited to 0.6 m/s/s. Measure it from raw IMU logs as the change in mean vertical acceleration between motors stopped and hover, divided by hover RPM/1000. Zero disables the correction. Needs ESC telemetry and must be measured again if motors, props or the autopilot mounting change.
+    // @Range: 0 0.03
+    // @Increment: 0.001
+    // @Units: m/s/s
+    // @User: Advanced
+    AP_GROUPINFO("ZVIB_KRPM", 12, NavEKF3, _zVibPerKrpm, 0.0f),
+
     AP_GROUPEND
 };
 
