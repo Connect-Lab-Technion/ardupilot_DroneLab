@@ -169,19 +169,19 @@ bool ModeSimulink::supervisor_start_ok()
     bool ok = true;
     const float lean = sup_lean_deg(ahrs);
     if (sup_start_tilt_deg > 0 && lean > sup_start_tilt_deg) {
-        gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP: not level (%.0f deg)", (double)lean);
+        gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP: not level (%.0f deg)", sup_name(), (double)lean);
         ok = false;
     }
     if (sup_hgt_cm > 0) {
         const RangeFinder::Status rs = copter.rangefinder.status_orient(ROTATION_PITCH_270);
         const float rng = copter.rangefinder.distance_orient(ROTATION_PITCH_270) * 100.0f;
         if (rs == RangeFinder::Status::OutOfRangeHigh || (rs == RangeFinder::Status::Good && rng > 30.0f)) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP: not on ground (%.0f cm)", (double)rng);
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP: not on ground (%.0f cm)", sup_name(), (double)rng);
             ok = false;
         }
     }
     if (!ok && sup_action >= 2) {
-        gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP: mode 99 refused");
+        gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP: mode refused", sup_name());
         return false;
     }
     return true;
@@ -193,7 +193,7 @@ void ModeSimulink::supervisor_report_peaks()
         return;
     }
     // t: lean deg, r: rate deg/s, m: max/mean motor, a: accel g, h: rangefinder cm
-    gcs().send_text(MAV_SEVERITY_INFO, "M99 pk t%.0f r%.0f m%.2f/%.2f a%.1f h%.0f",
+    gcs().send_text(MAV_SEVERITY_INFO, "%s pk t%.0f r%.0f m%.2f/%.2f a%.1f h%.0f", sup_name(),
                     (double)sup_pk[0], (double)sup_pk[1], (double)sup_pk[2], (double)sup_pk[3],
                     (double)sup_pk[4], (double)sup_pk[5]);
     sup_pk_valid = false;
@@ -307,21 +307,21 @@ bool ModeSimulink::supervisor_trip(uint16_t trig, float tilt, float rate, float 
         sup_reported |= fresh;
         const char *what = cut ? "CUT" : "WARN";
         if (fresh & SUP_TILT) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: lean %.0f deg", what, (double)tilt);
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: lean %.0f deg", sup_name(), what, (double)tilt);
         } else if (fresh & SUP_RATE) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: rate %.0f deg/s", what, (double)rate);
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: rate %.0f deg/s", sup_name(), what, (double)rate);
         } else if (fresh & SUP_MOT_MAX) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: motor at limit %.2f", what, (double)mmax);
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: motor at limit %.2f", sup_name(), what, (double)mmax);
         } else if (fresh & SUP_MOT_AVG) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: mean motor %.2f", what, (double)mavg);
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: mean motor %.2f", sup_name(), what, (double)mavg);
         } else if (fresh & SUP_ACC) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: impact %.1f g", what, (double)acc);
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: impact %.1f g", sup_name(), what, (double)acc);
         } else if (fresh & SUP_HGT) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: height %.0f cm", what, (double)rng);
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: height %.0f cm", sup_name(), what, (double)rng);
         } else if (fresh & SUP_RNG_LOST) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: rangefinder lost", what);
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: rangefinder lost", sup_name(), what);
         } else if (fresh & SUP_TIME) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M99 SUP %s: time limit", what);
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: time limit", sup_name(), what);
         }
 #if HAL_LOGGING_ENABLED
         AP::logger().Write_Error(LogErrorSubsystem::CRASH_CHECK, LogErrorCode::CRASH_CHECK_LOSS_OF_CONTROL);
@@ -330,9 +330,15 @@ bool ModeSimulink::supervisor_trip(uint16_t trig, float tilt, float rate, float 
     if (!cut) {
         return false;
     }
+    supervisor_cut();
+    return true;
+}
+
+// stop flying the model: mode 99 disarms (in exit()) and goes to Stabilize
+void ModeSimulink::supervisor_cut()
+{
     exit();
     set_mode(Mode::Number::STABILIZE, ModeReason::CRASH_FAILSAFE);
-    return true;
 }
 
 /*
@@ -405,16 +411,9 @@ bool ModeSimulink::check_if_received_message_from_dashboard(uint32_t threshold_m
     return true;
 }
 
-// simulink_run - runs the simulink controller
-// is called at 400Hz for most flight controllers. Always greater than 100Hz
-void ModeSimulink::run()
+// read ArduPilot's sensors into the model's in_parameters bus (modes 98 and 99)
+void ModeSimulink::read_parameters(in_parameters &parameter_data)
 {
-    // check if we have received a message from the dashboard within a given time, otherwise exit
-    // dashboard watchdog, M99_WD_MS (was a fixed 2000 ms)
-    if (check_if_received_message_from_dashboard((uint32_t)constrain_int16(sup_wd_ms, 100, 2000))) {
-        return;
-    }
-
     ////////////////////////////////////////////////////////
     // Prepare the arguments for the controller, given by the generated ert_main ------------
 
@@ -471,20 +470,6 @@ void ModeSimulink::run()
     //     arg_vel_est[2] = 0.0F;
     // }
 
-    ////////////////////////////////////////////////////////
-    // Prepare input structures for the new step function interface
-    in_dashboard dashboard_data = {};
-    dashboard_data.time_world = (real_T)ref_time_world;
-    dashboard_data.master_switch = (boolean_T)ref_master_switch;
-    dashboard_data.power = (real_T)ref_power_gain;
-    dashboard_data.ref_x = (real_T)ref_pos_x;
-    dashboard_data.ref_y = (real_T)ref_pos_y;
-    dashboard_data.ref_z = (real_T)ref_pos_z;
-    dashboard_data.ref_yaw = (real_T)ref_orient_yaw;
-    dashboard_data.ref_pitch = (real_T)ref_orient_pitch;
-    dashboard_data.ref_roll = (real_T)ref_orient_roll;
-
-    in_parameters parameter_data = {};
     parameter_data.accelerometer_x = (real_T)accel_vals.x;
     parameter_data.accelerometer_y = (real_T)accel_vals.y;
     parameter_data.accelerometer_z = (real_T)accel_vals.z;
@@ -503,31 +488,23 @@ void ModeSimulink::run()
     parameter_data.battery_voltage = (real_T)copter.battery.voltage();
     parameter_data.battery_current = (real_T)(copter.battery.current_amps(current) ? current : 0.0F);
     parameter_data.yaw = (real_T)ahrs.get_yaw_rad();
+}
 
-    // Output structures
-    out_controllers controller_outputs = {};
-    out_estimators estimator_outputs = {};
-    out_sensors sensor_outputs = {};
-
-    // Step the model with new structure interface
-    labController.step(&dashboard_data, &parameter_data,
-                       &controller_outputs, &estimator_outputs, &sensor_outputs);
-
-    // safety supervisor: watches only, never changes the commands; may disarm and leave the mode
-    {
-        const float sup_mot[4] = {(float)controller_outputs.motor1, (float)controller_outputs.motor2,
-                                  (float)controller_outputs.motor3, (float)controller_outputs.motor4};
-        if (supervisor_check(sup_mot)) {
-            return;
-        }
-    }
-
+// model motor commands (0..1, model order) to PWM (modes 98 and 99)
+void ModeSimulink::set_motor_outputs(const out_controllers &controller_outputs)
+{
     // PWM output is between 1000 and 2000 (0% - 100%)
     motor_out_1 = (float)controller_outputs.motor1 * 1000 + 1000;
     motor_out_2 = (float)controller_outputs.motor2 * 1000 + 1000;
     motor_out_3 = (float)controller_outputs.motor3 * 1000 + 1000;
     motor_out_4 = (float)controller_outputs.motor4 * 1000 + 1000;
+}
 
+// fill the DRONE_TO_DASHBOARD message (modes 98 and 99)
+void ModeSimulink::store_telemetry(const in_dashboard &dashboard_data, const in_parameters &parameter_data,
+                                   const out_controllers &controller_outputs, const out_estimators &estimator_outputs,
+                                   const out_sensors &sensor_outputs)
+{
     /////////////////////////////////////////////////////////
     // Create mavlink structure and populate from stored Simulink structures
     // Lock mutex before accessing shared data
@@ -603,6 +580,54 @@ void ModeSimulink::run()
         mavlink_data.out_sensors_barometer_pressure = (float)sensor_outputs.barometer_pressure;
         mavlink_data.out_sensors_rangefinder_distance = (float)sensor_outputs.rangefinder_distance;
     }
+}
+
+// simulink_run - runs the simulink controller
+// is called at 400Hz for most flight controllers. Always greater than 100Hz
+void ModeSimulink::run()
+{
+    // check if we have received a message from the dashboard within a given time, otherwise exit
+    // dashboard watchdog, M99_WD_MS (was a fixed 2000 ms)
+    if (check_if_received_message_from_dashboard((uint32_t)constrain_int16(sup_wd_ms, 100, 2000))) {
+        return;
+    }
+
+    ////////////////////////////////////////////////////////
+    // Prepare input structures for the new step function interface
+    in_dashboard dashboard_data = {};
+    dashboard_data.time_world = (real_T)ref_time_world;
+    dashboard_data.master_switch = (boolean_T)ref_master_switch;
+    dashboard_data.power = (real_T)ref_power_gain;
+    dashboard_data.ref_x = (real_T)ref_pos_x;
+    dashboard_data.ref_y = (real_T)ref_pos_y;
+    dashboard_data.ref_z = (real_T)ref_pos_z;
+    dashboard_data.ref_yaw = (real_T)ref_orient_yaw;
+    dashboard_data.ref_pitch = (real_T)ref_orient_pitch;
+    dashboard_data.ref_roll = (real_T)ref_orient_roll;
+
+    in_parameters parameter_data = {};
+    read_parameters(parameter_data);
+
+    // Output structures
+    out_controllers controller_outputs = {};
+    out_estimators estimator_outputs = {};
+    out_sensors sensor_outputs = {};
+
+    // Step the model with new structure interface
+    labController.step(&dashboard_data, &parameter_data,
+                       &controller_outputs, &estimator_outputs, &sensor_outputs);
+
+    // safety supervisor: watches only, never changes the commands; may disarm and leave the mode
+    {
+        const float sup_mot[4] = {(float)controller_outputs.motor1, (float)controller_outputs.motor2,
+                                  (float)controller_outputs.motor3, (float)controller_outputs.motor4};
+        if (supervisor_check(sup_mot)) {
+            return;
+        }
+    }
+
+    set_motor_outputs(controller_outputs);
+    store_telemetry(dashboard_data, parameter_data, controller_outputs, estimator_outputs, sensor_outputs);
 }
 
 // send_modeSimulink_log

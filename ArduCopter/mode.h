@@ -101,6 +101,7 @@ public:
         AUTOROTATE =   26,  // Autonomous autorotation
         AUTO_RTL =     27,  // Auto RTL, this is not a true mode, AUTO will report as this mode if entered to perform a DO_LAND_START Landing sequence
         TURTLE =       28,  // Flip over after crash
+        SIMULINK_RC =  98,  // Simulink controller flown from the RC transmitter
         SIMULINK =     99,  // Custom mode for Simulink
 
         // Mode number 30 reserved for "offboard" for external/lua control.
@@ -430,6 +431,13 @@ public:
 };
 
 #if MODE_SIMULINK_ENABLED
+// buses of the generated Simulink model (AC_Simulink/FCS_model_types.h)
+struct in_dashboard;
+struct in_parameters;
+struct out_controllers;
+struct out_estimators;
+struct out_sensors;
+
 class ModeSimulink : public Mode {
 
 public:
@@ -458,10 +466,14 @@ protected:
     const char *name() const override { return "SIMULINK"; }
     const char *name4() const override { return "SMLK"; }
 
-private: 
-    void arm_motors();
-    void disarm_motors();
-    bool check_if_received_message_from_dashboard(uint32_t threshold_ms);
+    // shared with mode 98
+    void read_parameters(in_parameters &parameter_data);
+    void set_motor_outputs(const out_controllers &controller_outputs);
+    void store_telemetry(const in_dashboard &dashboard_data, const in_parameters &parameter_data,
+                         const out_controllers &controller_outputs, const out_estimators &estimator_outputs,
+                         const out_sensors &sensor_outputs);
+    virtual const char *sup_name() const { return "M99"; }
+    virtual void supervisor_cut();
 
     // ---- mode-99 safety supervisor (see mode_simulink.cpp) ----
     bool supervisor_start_ok();
@@ -509,6 +521,46 @@ private:
     mavlink_drone_to_dashboard_t mavlink_data;
     HAL_Semaphore mavlink_data_mutex;
 
+private:
+    void arm_motors();
+    void disarm_motors();
+    bool check_if_received_message_from_dashboard(uint32_t threshold_ms);
+};
+
+// mode 98: the same Simulink model, flown from the RC transmitter (see mode_simulink_rc.cpp)
+class ModeSimulinkRC : public ModeSimulink {
+
+public:
+    ModeSimulinkRC(void);
+
+    // M98_ parameters
+    static const struct AP_Param::GroupInfo var_info[];
+    Number mode_number() const override { return Number::SIMULINK_RC; }
+
+    bool init(bool ignore_checks) override;
+    void run() override;
+    void exit() override;
+    void output_to_motors() override;
+
+protected:
+    const char *name() const override { return "SIMULINK_RC"; }
+    const char *name4() const override { return "SMRC"; }
+    const char *sup_name() const override { return "M98"; }
+    void supervisor_cut() override;
+
+private:
+    bool map_motors();
+    bool estimate_settled() const;
+
+    AP_Float rc_angle_max_deg;    // M98_ANGLE
+    AP_Float rc_yaw_rate_dps;     // M98_YAW_RATE
+
+    uint8_t motor_map[4];         // ArduPilot motor index of model motors 1..4
+    bool model_active;            // the model drives the motors
+    float est_roll, est_pitch, est_yaw;   // model estimates from the last step, rad
+    float yaw_ref;                // rad, in the model's own yaw (zero at mode entry)
+    uint32_t settle_msg_ms;
+    uint32_t log_ms;
 };
 #endif
 

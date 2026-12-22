@@ -85,6 +85,10 @@ MAV_STATE GCS_MAVLINK_Copter::vehicle_system_status() const
 #if MODE_SIMULINK_ENABLED
 void GCS_MAVLINK_Copter::send_modeSimulink_drone_to_dashboard()
 {
+    if (copter.flightmode->mode_number() == Mode::Number::SIMULINK_RC) {
+        copter.mode_simulink_rc.send_drone_to_dashboard(chan);
+        return;
+    }
     copter.mode_simulink.send_drone_to_dashboard(chan);
 }
 #endif

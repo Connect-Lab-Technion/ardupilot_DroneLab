@@ -149,7 +149,7 @@ const AP_Param::Info Copter::var_info[] = {
     // @Param: FLTMODE1
     // @DisplayName: Flight Mode 1
     // @Description: Flight mode when pwm of Flightmode channel(FLTMODE_CH) is <= 1230
-    // @Values: 0:Stabilize,1:Acro,2:AltHold,3:Auto,4:Guided,5:Loiter,6:RTL,7:Circle,9:Land,11:Drift,13:Sport,14:Flip,15:AutoTune,16:PosHold,17:Brake,18:Throw,19:Avoid_ADSB,20:Guided_NoGPS,21:Smart_RTL,22:FlowHold,23:Follow,24:ZigZag,25:SystemID,26:Heli_Autorotate,27:Auto RTL,28:Turtle,99:Simulink
+    // @Values: 0:Stabilize,1:Acro,2:AltHold,3:Auto,4:Guided,5:Loiter,6:RTL,7:Circle,9:Land,11:Drift,13:Sport,14:Flip,15:AutoTune,16:PosHold,17:Brake,18:Throw,19:Avoid_ADSB,20:Guided_NoGPS,21:Smart_RTL,22:FlowHold,23:Follow,24:ZigZag,25:SystemID,26:Heli_Autorotate,27:Auto RTL,28:Turtle,98:Simulink RC,99:Simulink
     // @User: Standard
     GSCALAR(flight_mode1, "FLTMODE1",               (uint8_t)FLIGHT_MODE_1),
 
@@ -1062,6 +1062,10 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
     // @Path: mode_simulink.cpp
     // Drone Lab fork: index 40 chosen far from upstream's low var_info2 indices
     AP_SUBGROUPPTR(mode_simulink_ptr, "M99", 40, ParametersG2, ModeSimulink),
+
+    // @Group: M98
+    // @Path: mode_simulink_rc.cpp
+    AP_SUBGROUPPTR(mode_simulink_rc_ptr, "M98", 41, ParametersG2, ModeSimulinkRC),
 #endif
 
     // @Param: TKOFF_THR_MAX
@@ -1227,6 +1231,7 @@ ParametersG2::ParametersG2(void) :
 #endif
 #if MODE_SIMULINK_ENABLED
     ,mode_simulink_ptr(&copter.mode_simulink)
+    ,mode_simulink_rc_ptr(&copter.mode_simulink_rc)
 #endif
 #if MODE_ACRO_ENABLED || MODE_SPORT_ENABLED
     ,command_model_acro_rp(ACRO_RP_RATE_DEFAULT, ACRO_RP_EXPO_DEFAULT, 0.0f)

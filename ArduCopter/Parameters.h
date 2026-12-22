@@ -619,6 +619,8 @@ public:
 #if MODE_SIMULINK_ENABLED
     // mode-99 (Simulink) safety supervisor parameters, M99_*
     void *mode_simulink_ptr;
+    // mode-98 (Simulink from RC) parameters, M98_*
+    void *mode_simulink_rc_ptr;
 #endif
 
     // command model parameters

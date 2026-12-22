@@ -228,6 +228,7 @@ public:
     friend class ModeAutorotate;
     friend class ModeTurtle;
     friend class ModeSimulink;
+    friend class ModeSimulinkRC;
 
     friend class _AutoTakeoff;
 
@@ -1105,6 +1106,7 @@ private:
 #endif
 #if MODE_SIMULINK_ENABLED
     ModeSimulink mode_simulink;
+    ModeSimulinkRC mode_simulink_rc;
 #endif
 
     // mode.cpp
