@@ -474,9 +474,25 @@ protected:
                          const out_sensors &sensor_outputs);
     virtual const char *sup_name() const { return "M99"; }
     virtual void supervisor_cut();
+    virtual bool supervisor_hands_over(uint16_t trig) const { return false; }
+    bool map_motors();
+    uint8_t motor_map[4] {0, 1, 2, 3};     // ArduPilot motor index of model motors 1..4
+
+    // supervisor trigger bits, also logged in M99S.Trig
+    enum SupTrig : uint16_t {
+        SUP_TILT     = 1U << 0,
+        SUP_RATE     = 1U << 1,
+        SUP_MOT_MAX  = 1U << 2,
+        SUP_MOT_AVG  = 1U << 3,
+        SUP_ACC      = 1U << 4,
+        SUP_HGT      = 1U << 5,
+        SUP_RNG_LOST = 1U << 6,
+        SUP_TIME     = 1U << 7,
+        SUP_NAN      = 1U << 8,            // model output not finite (mode 98)
+    };
 
     // ---- mode-99 safety supervisor (see mode_simulink.cpp) ----
-    bool supervisor_start_ok();
+    bool supervisor_start_ok(bool in_flight = false);
     void supervisor_reset();
     bool supervisor_check(const float mot[4]);
     bool supervisor_trip(uint16_t trig, float tilt, float rate, float mmax, float mavg, float acc, float rng);
@@ -493,11 +509,13 @@ protected:
     AP_Int16 sup_wd_ms;           // M99_WD_MS
     AP_Int16 sup_tmax_s;          // M99_TMAX
     AP_Float sup_start_tilt_deg;  // M99_START_TILT
+    AP_Int8  sup_mot_map;         // M99_MOT_MAP: 0 not chosen, 1 by place on the frame, 2 straight
 
     uint32_t sup_tilt_ms, sup_rate_ms, sup_motmax_ms, sup_motavg_ms, sup_acc_ms;
     uint32_t sup_hgt_ms, sup_rnglost_ms;   // start of the current exceedance, 0 = none
     uint32_t sup_run_start_ms;             // first time the motors ran since entering the mode
     uint32_t sup_log_ms;
+    uint16_t sup_trip_bits;                // what caused the last cut or hand-over
     uint16_t sup_reported;                 // triggers already announced since entering the mode
     bool sup_running_prev;
     bool sup_pk_valid;
@@ -542,20 +560,32 @@ public:
     void exit() override;
     void output_to_motors() override;
 
+    // keeps the model's estimate settled while another mode flies, so that mode 98 can be entered in flight
+    void background_update();
+
+    // speed of the model's roll, pitch and yaw reference filters, rad/s
+    static bool set_stick_filter(float w);
+    static constexpr float MODEL_FILTER_W = 3.0f;      // as generated from Simulink
+
 protected:
     const char *name() const override { return "SIMULINK_RC"; }
     const char *name4() const override { return "SMRC"; }
     const char *sup_name() const override { return "M98"; }
     void supervisor_cut() override;
+    bool supervisor_hands_over(uint16_t trig) const override;
 
 private:
-    bool map_motors();
     bool estimate_settled() const;
+    void start_model();
+    void log_model(float roll_ref, float pitch_ref, const out_controllers &c, float collective, bool active, uint32_t interval_ms);
 
     AP_Float rc_angle_max_deg;    // M98_ANGLE
     AP_Float rc_yaw_rate_dps;     // M98_YAW_RATE
+    AP_Int8  rc_air_entry;        // M98_AIR
+    AP_Float rc_stick_w;          // M98_STICK
 
-    uint8_t motor_map[4];         // ArduPilot motor index of model motors 1..4
+    bool bg_running;              // the model is initialised and stepped every loop
+    uint32_t bg_settled_ms;       // since when the background estimate agrees with ArduPilot's, 0 = it does not
     bool model_active;            // the model drives the motors
     float est_roll, est_pitch, est_yaw;   // model estimates from the last step, rad
     float yaw_ref;                // rad, in the model's own yaw (zero at mode entry)

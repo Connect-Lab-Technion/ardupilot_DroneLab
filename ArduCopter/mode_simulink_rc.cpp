@@ -17,7 +17,9 @@ extern FCS_model labController;     // the one model instance, defined in mode_s
  *   - throttle stick = collective motor command, with the same curve as Stabilize. The
  *     model's altitude loop runs but its thrust is not used, so no rangefinder is needed
  *   - normal ArduPilot arming, arming checks and failsafes. Entering the mode does not arm,
- *     and leaving it does not disarm: the pilot can switch to Stabilize or Loiter in flight
+ *     and leaving it does not disarm: the pilot can switch to Stabilize or Loiter in flight,
+ *     and back to mode 98 when M98_AIR is set
+ *   - the stick filter is faster than the generated one (M98_STICK), to feel like Stabilize
  *   - no dashboard is needed. Telemetry (msg 9902) has the same layout as in mode 99
  *   - model motors are matched to ArduPilot motors by position, so the SERVOn_FUNCTION
  *     order that the native modes need works here too
@@ -34,8 +36,8 @@ const AP_Param::GroupInfo ModeSimulinkRC::var_info[] = {
 
     // @Param: _SUP
     // @DisplayName: Mode-98 supervisor action
-    // @Description: What the safety supervisor does in mode 98 when a limit is passed. Cut disarms and goes to Stabilize. Hand over goes to Stabilize with the motors running, so the pilot keeps control through ArduPilot's own controller.
-    // @Values: 0:Off,1:Warn and log only,2:Cut,3:Hand over to Stabilize
+    // @Description: What the safety supervisor does in mode 98 when a limit is passed. Cut disarms and goes to Stabilize. Split goes to Stabilize with the motors running when the model has lost control (lean, body rate, output not a number) and cuts on every other limit (impact, motors at their limit).
+    // @Values: 0:Off,1:Warn and log only,2:Cut,3:Split
     // @User: Standard
     AP_GROUPINFO("_SUP", 1, ModeSimulinkRC, sup_action, 2),
 
@@ -127,6 +129,21 @@ const AP_Param::GroupInfo ModeSimulinkRC::var_info[] = {
     // @User: Standard
     AP_GROUPINFO("_YAW_RATE", 21, ModeSimulinkRC, rc_yaw_rate_dps, 45),
 
+    // @Param: _AIR
+    // @DisplayName: Mode-98 entry in flight
+    // @Description: 1 allows switching to mode 98 in flight. The model then runs in the background in every mode except 99, so that its attitude estimate is ready. This costs processor time: check the PM log message on the bench first.
+    // @Values: 0:On the ground only,1:Also in flight
+    // @User: Standard
+    AP_GROUPINFO("_AIR", 22, ModeSimulinkRC, rc_air_entry, 0),
+
+    // @Param: _STICK
+    // @DisplayName: Mode-98 stick response
+    // @Description: Speed of the filter between the sticks and the model's attitude controller. 3 is the filter as generated from Simulink. Takes effect when the model is started (entry on the ground, or boot with M98_AIR 1).
+    // @Units: rad/s
+    // @Range: 3 30
+    // @User: Standard
+    AP_GROUPINFO("_STICK", 23, ModeSimulinkRC, rc_stick_w, 20),
+
     AP_GROUPEND
 };
 
@@ -143,50 +160,90 @@ ModeSimulinkRC::ModeSimulinkRC(void) : ModeSimulink()
 }
 
 /*
- * Match each model motor to the ArduPilot motor at the same place on the frame.
- * Model order (mixer Controller.Q2Ts): 1 rear left, 2 front left, 3 rear right, 4 front right.
- * Signs below: ArduPilot's roll/pitch/yaw factor of the motor at that place, with the
- * propeller directions the model assumes. false = no match, the mode must not be used.
+ * The model smooths every reference with a second-order filter (3 rad/s, damping 0.707), which
+ * makes the sticks feel slow. The filter coefficients are plain variables in the generated code,
+ * so mode 98 runs the roll, pitch and yaw reference filters at M98_STICK instead. Estimator and
+ * controller are not touched, and mode 99 puts the generated values back.
+ * false = the generated filter is not the one expected here; nothing is changed then.
+ * To do: make the filter speed an input of the Simulink model, and remove this.
  */
-bool ModeSimulinkRC::map_motors()
+static void stick_filter_coeffs(double w, double A[2], double C[2], double B)
 {
-    static const int8_t want[4][3] = {
-        // roll pitch yaw
-        { +1, -1, +1 },     // rear left, CCW
-        { +1, +1, -1 },     // front left, CW
-        { -1, -1, -1 },     // rear right, CW
-        { -1, +1, +1 },     // front right, CCW
+    // zero-order-hold discretisation of w^2 / (s^2 + 2 z w s + w^2) at 400 Hz
+    const double z = M_SQRT1_2, T = 0.0025;
+    const double wd = w * sqrt(1.0 - z * z);
+    const double e = exp(-z * w * T), c = cos(wd * T), q = (z * w / wd) * sin(wd * T);
+    A[0] = 2.0 * e * c;
+    A[1] = -e * e;
+    C[0] = (1.0 - e * (c + q)) / B;
+    C[1] = (e * e + e * (q - c)) / B;
+}
+
+bool ModeSimulinkRC::set_stick_filter(float w)
+{
+    auto &P = FCS_model::FCS_model_P;
+    struct { real_T *A, *C; real_T B; } f[3] = {
+        { P.DiscreteStateSpace_A_n, P.DiscreteStateSpace_C_a,  P.DiscreteStateSpace_B_p },    // roll
+        { P.DiscreteStateSpace_A_j, P.DiscreteStateSpace_C_al, P.DiscreteStateSpace_B_d },    // pitch
+        { P.DiscreteStateSpace_A_f, P.DiscreteStateSpace_C_c,  P.DiscreteStateSpace_B_l },    // yaw
     };
-    for (uint8_t m = 0; m < 4; m++) {
-        bool found = false;
-        for (uint8_t i = 0; i < 4; i++) {
-            if (!motors->is_motor_enabled(i)) {
-                return false;
-            }
-            if (motors->get_roll_factor(i) * want[m][0] > 0.1f &&
-                motors->get_pitch_factor(i) * want[m][1] > 0.1f &&
-                motors->get_yaw_factor(i) * want[m][2] > 0.1f) {
-                motor_map[m] = i;
-                found = true;
-            }
+    static bool checked, known;
+    static real_T gen[3][4];        // the generated values
+    if (!checked) {
+        checked = known = true;
+        for (uint8_t i = 0; i < 3; i++) {
+            double A[2], C[2];
+            stick_filter_coeffs(MODEL_FILTER_W, A, C, f[i].B);
+            // the firmware is compiled with single-precision constants, so allow for their rounding
+            known = known && fabs(A[0] - f[i].A[0]) < 1e-6 && fabs(A[1] - f[i].A[1]) < 1e-6 &&
+                    fabs(C[0] - f[i].C[0]) < 1e-6 && fabs(C[1] - f[i].C[1]) < 1e-6;
+            gen[i][0] = f[i].A[0]; gen[i][1] = f[i].A[1]; gen[i][2] = f[i].C[0]; gen[i][3] = f[i].C[1];
         }
-        if (!found) {
-            return false;
+    }
+    if (!known) {
+        return false;
+    }
+    for (uint8_t i = 0; i < 3; i++) {
+        if (w <= MODEL_FILTER_W) {
+            f[i].A[0] = gen[i][0]; f[i].A[1] = gen[i][1]; f[i].C[0] = gen[i][2]; f[i].C[1] = gen[i][3];
+        } else {
+            stick_filter_coeffs(w, f[i].A, f[i].C, f[i].B);
         }
     }
     return true;
 }
 
+// put the model in its start state, with mode 98's stick filter
+void ModeSimulinkRC::start_model()
+{
+    if (!set_stick_filter(constrain_float(rc_stick_w, MODEL_FILTER_W, 30.0f))) {
+        gcs().send_text(MAV_SEVERITY_WARNING, "M98: stick filter unknown, slow sticks");
+    }
+    labController.initialize();
+    est_roll = est_pitch = est_yaw = 0.0f;
+    yaw_ref = 0.0f;
+    bg_settled_ms = 0;
+    start_time = AP_HAL::millis();
+}
+
 bool ModeSimulinkRC::init(bool ignore_checks)
 {
-    // The model's attitude estimate starts at zero and settles over several seconds, so the
-    // mode can only be entered on the ground
-    if (motors->armed() && (!copter.ap.land_complete || !copter.ap.throttle_zero)) {
-        gcs().send_text(MAV_SEVERITY_CRITICAL, "M98: enter on the ground, throttle down");
-        return false;
+    // The model's attitude estimate starts at zero and settles over several seconds. In flight the
+    // mode can only be entered when the model already runs in the background and has settled
+    const bool in_flight = motors->armed() && (!copter.ap.land_complete || !copter.ap.throttle_zero);
+    if (in_flight) {
+        if (rc_air_entry <= 0) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M98: enter on the ground, throttle down");
+            return false;
+        }
+        if (!bg_running || bg_settled_ms == 0 || AP_HAL::millis() - bg_settled_ms < 1000) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M98: refused, estimate not settled (r%.0f p%.0f deg)",
+                            (double)degrees(est_roll - ahrs.get_roll_rad()), (double)degrees(est_pitch - ahrs.get_pitch_rad()));
+            return false;
+        }
     }
     supervisor_reset();
-    if (!supervisor_start_ok()) {
+    if (!supervisor_start_ok(in_flight)) {
         return false;
     }
     if (!map_motors()) {
@@ -194,17 +251,17 @@ bool ModeSimulinkRC::init(bool ignore_checks)
         return false;
     }
 
-    labController.initialize();
+    if (in_flight) {
+        yaw_ref = est_yaw;      // hold the heading of this moment; the filters already follow sticks and heading
+    } else {
+        start_model();
+    }
 
     motor_out_1 = motor_out_2 = motor_out_3 = motor_out_4 = 0.0f;
     model_active = false;
-    est_roll = est_pitch = est_yaw = 0.0f;
-    yaw_ref = 0.0f;
     settle_msg_ms = 0;
-    log_ms = 0;
     ref_master_switch = 0;
-    start_time = AP_HAL::millis();
-    last_drone_msg_ms = start_time;
+    last_drone_msg_ms = AP_HAL::millis();
     {
         WITH_SEMAPHORE(mavlink_data_mutex);
         memset(&mavlink_data, 0, sizeof(mavlink_data));
@@ -281,7 +338,8 @@ void ModeSimulinkRC::run()
         const float tau_p = (float)controller_outputs.cmd_tau_pitch;
         const float tau_y = (float)controller_outputs.cmd_tau_yaw;
         if (!isfinite(tau_r) || !isfinite(tau_p) || !isfinite(tau_y)) {
-            gcs().send_text(MAV_SEVERITY_CRITICAL, "M98 SUP CUT: model output not finite");
+            sup_trip_bits = SUP_NAN;
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "M98 SUP %s: model output not finite", supervisor_hands_over(SUP_NAN) ? "HANDOVER" : "CUT");
             supervisor_cut();
             return;
         }
@@ -312,9 +370,72 @@ void ModeSimulinkRC::run()
 
     store_telemetry(dashboard_data, parameter_data, controller_outputs, estimator_outputs, sensor_outputs);
 
+    log_model(roll_ref, pitch_ref, controller_outputs, collective, active, 20);
+}
+
+/*
+ * Runs after the active flight mode, every loop. With M98_AIR set, the model is stepped with its
+ * controller off (master switch 0) while another mode flies. The reference filters follow the
+ * sticks and the heading, so nothing jumps when mode 98 takes over. The motors are not touched.
+ */
+void ModeSimulinkRC::background_update()
+{
+    const Mode::Number active_mode = copter.flightmode->mode_number();
+    if (active_mode == Mode::Number::SIMULINK_RC) {
+        bg_running = true;      // stepped by run()
+        bg_settled_ms = 0;
+        return;
+    }
+    if (rc_air_entry <= 0 || active_mode == Mode::Number::SIMULINK) {
+        bg_running = false;     // off, or the model belongs to mode 99
+        bg_settled_ms = 0;
+        return;
+    }
+    if (!bg_running) {
+        start_model();
+        bg_running = true;
+    }
+
+    float roll_ref, pitch_ref;
+    const float angle_max = radians(constrain_float(rc_angle_max_deg, 5.0f, 30.0f));
+    get_pilot_desired_lean_angles_rad(roll_ref, pitch_ref, angle_max, angle_max);
+    yaw_ref = est_yaw;
+
+    in_dashboard dashboard_data = {};
+    dashboard_data.time_world = (real_T)((AP_HAL::millis() - start_time) * 0.001f);
+    dashboard_data.power = 1.0;
+    dashboard_data.ref_z = (real_T)RC_REF_Z_M;
+    dashboard_data.ref_yaw = (real_T)yaw_ref;
+    dashboard_data.ref_pitch = (real_T)pitch_ref;
+    dashboard_data.ref_roll = (real_T)roll_ref;
+
+    in_parameters parameter_data = {};
+    read_parameters(parameter_data);
+
+    out_controllers controller_outputs = {};
+    out_estimators estimator_outputs = {};
+    out_sensors sensor_outputs = {};
+    labController.step(&dashboard_data, &parameter_data,
+                       &controller_outputs, &estimator_outputs, &sensor_outputs);
+    est_roll = (float)estimator_outputs.orient_roll;
+    est_pitch = (float)estimator_outputs.orient_pitch;
+    est_yaw = (float)estimator_outputs.orient_yaw;
+
+    // a not-finite estimate fails this comparison, so it can never be taken as settled
+    if (!estimate_settled()) {
+        bg_settled_ms = 0;
+    } else if (bg_settled_ms == 0) {
+        bg_settled_ms = AP_HAL::millis();
+    }
+    log_model(roll_ref, pitch_ref, controller_outputs, 0.0f, false, 100);
+}
+
+void ModeSimulinkRC::log_model(float roll_ref, float pitch_ref, const out_controllers &controller_outputs,
+                               float collective, bool active, uint32_t interval_ms)
+{
 #if HAL_LOGGING_ENABLED
     const uint32_t now = AP_HAL::millis();
-    if (now - log_ms >= 20) {
+    if (now - log_ms >= interval_ms) {
         log_ms = now;
         // references, model estimates (deg) and torques (mN m); compare R,P with ATT.Roll,Pitch
         AP::logger().Write("M98", "TimeUS,DR,DP,DY,R,P,Y,TR,TP,TY,Col,Act", "QffffffffffB",
@@ -358,10 +479,16 @@ void ModeSimulinkRC::exit()
     supervisor_report_peaks();
 }
 
+// M98_SUP 3: only when the model lost control. Any other limit in the same loop means cut
+bool ModeSimulinkRC::supervisor_hands_over(uint16_t trig) const
+{
+    return sup_action == 3 && (trig & ~(SUP_TILT | SUP_RATE | SUP_NAN)) == 0;
+}
+
 void ModeSimulinkRC::supervisor_cut()
 {
     model_active = false;
-    if (sup_action != 3) {
+    if (!supervisor_hands_over(sup_trip_bits)) {
         copter.arming.disarm(AP_Arming::Method::CRASH, false);
     }
     set_mode(Mode::Number::STABILIZE, ModeReason::CRASH_FAILSAFE);

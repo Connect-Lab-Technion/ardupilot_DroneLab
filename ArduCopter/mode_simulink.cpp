@@ -107,6 +107,13 @@ const AP_Param::GroupInfo ModeSimulink::var_info[] = {
     // @User: Standard
     AP_GROUPINFO("_START_TILT", 11, ModeSimulink, sup_start_tilt_deg, 10),
 
+    // @Param: _MOT_MAP
+    // @DisplayName: Mode-99 motor order
+    // @Description: How model motors 1..4 are matched to ArduPilot motors 1..4. By place on the frame is right when the native modes (Stabilize) fly with the current FRAME_TYPE and SERVOn_FUNCTION. Straight sends model motor n to ArduPilot motor n, as before this parameter existed (board no. 1). While not chosen, mode 99 is refused if the two differ, because the wrong one flips the drone at take-off.
+    // @Values: 0:Not chosen,1:By place on the frame,2:Straight
+    // @User: Standard
+    AP_GROUPINFO("_MOT_MAP", 12, ModeSimulink, sup_mot_map, 0),
+
     AP_GROUPEND
 };
 
@@ -114,18 +121,6 @@ ModeSimulink::ModeSimulink(void) : Mode()
 {
     AP_Param::setup_object_defaults(this, var_info);
 }
-
-// trigger bits, also logged in M99S.Trig
-enum : uint16_t {
-    SUP_TILT     = 1U << 0,
-    SUP_RATE     = 1U << 1,
-    SUP_MOT_MAX  = 1U << 2,
-    SUP_MOT_AVG  = 1U << 3,
-    SUP_ACC      = 1U << 4,
-    SUP_HGT      = 1U << 5,
-    SUP_RNG_LOST = 1U << 6,
-    SUP_TIME     = 1U << 7,
-};
 
 // true once cond has held for at least hold_ms; since = start of the current exceedance (0 = none)
 static bool sup_held(bool cond, uint32_t now, uint32_t &since, uint32_t hold_ms)
@@ -160,8 +155,43 @@ void ModeSimulink::supervisor_reset()
     }
 }
 
-// start check: level and on the ground. false = refuse to enter mode 99
-bool ModeSimulink::supervisor_start_ok()
+/*
+ * Match each model motor to the ArduPilot motor at the same place on the frame.
+ * Model order (mixer Controller.Q2Ts): 1 rear left, 2 front left, 3 rear right, 4 front right.
+ * Signs below: ArduPilot's roll/pitch/yaw factor of the motor at that place, with the
+ * propeller directions the model assumes. false = no match.
+ */
+bool ModeSimulink::map_motors()
+{
+    static const int8_t want[4][3] = {
+        // roll pitch yaw
+        { +1, -1, +1 },     // rear left, CCW
+        { +1, +1, -1 },     // front left, CW
+        { -1, -1, -1 },     // rear right, CW
+        { -1, +1, +1 },     // front right, CCW
+    };
+    for (uint8_t m = 0; m < 4; m++) {
+        bool found = false;
+        for (uint8_t i = 0; i < 4; i++) {
+            if (!motors->is_motor_enabled(i)) {
+                return false;
+            }
+            if (motors->get_roll_factor(i) * want[m][0] > 0.1f &&
+                motors->get_pitch_factor(i) * want[m][1] > 0.1f &&
+                motors->get_yaw_factor(i) * want[m][2] > 0.1f) {
+                motor_map[m] = i;
+                found = true;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// start check: level and on the ground (in_flight: level only). false = refuse to enter the mode
+bool ModeSimulink::supervisor_start_ok(bool in_flight)
 {
     if (sup_action <= 0) {
         return true;
@@ -172,7 +202,7 @@ bool ModeSimulink::supervisor_start_ok()
         gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP: not level (%.0f deg)", sup_name(), (double)lean);
         ok = false;
     }
-    if (sup_hgt_cm > 0) {
+    if (sup_hgt_cm > 0 && !in_flight) {
         const RangeFinder::Status rs = copter.rangefinder.status_orient(ROTATION_PITCH_270);
         const float rng = copter.rangefinder.distance_orient(ROTATION_PITCH_270) * 100.0f;
         if (rs == RangeFinder::Status::OutOfRangeHigh || (rs == RangeFinder::Status::Good && rng > 30.0f)) {
@@ -305,7 +335,7 @@ bool ModeSimulink::supervisor_trip(uint16_t trig, float tilt, float rate, float 
     const uint16_t fresh = trig & ~sup_reported;
     if (fresh != 0) {
         sup_reported |= fresh;
-        const char *what = cut ? "CUT" : "WARN";
+        const char *what = !cut ? "WARN" : (supervisor_hands_over(trig) ? "HANDOVER" : "CUT");
         if (fresh & SUP_TILT) {
             gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: lean %.0f deg", sup_name(), what, (double)tilt);
         } else if (fresh & SUP_RATE) {
@@ -330,6 +360,7 @@ bool ModeSimulink::supervisor_trip(uint16_t trig, float tilt, float rate, float 
     if (!cut) {
         return false;
     }
+    sup_trip_bits = trig;
     supervisor_cut();
     return true;
 }
@@ -354,7 +385,23 @@ bool ModeSimulink::init(bool ignore_checks)
         return false;
     }
 
-    // initialise the lab controller
+    // motor order, see M99_MOT_MAP
+    {
+        const bool matched = map_motors();
+        const bool straight = matched && motor_map[0] == 0 && motor_map[1] == 1 && motor_map[2] == 2 && motor_map[3] == 3;
+        if (sup_mot_map == 2) {
+            for (uint8_t m = 0; m < 4; m++) {
+                motor_map[m] = m;
+            }
+        } else if (!matched || (sup_mot_map != 1 && !straight)) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, matched ? "M99: choose the motor order, M99_MOT_MAP"
+                                                           : "M99: motor layout does not match the model");
+            return false;
+        }
+    }
+
+    // initialise the lab controller, with the reference filters as generated (mode 98 may have changed them)
+    ModeSimulinkRC::set_stick_filter(ModeSimulinkRC::MODEL_FILTER_W);
     labController.initialize();
 
     // arm motors
@@ -753,9 +800,9 @@ void ModeSimulink::output_to_motors()
         int8_t i;
         for (i = 0; i <= 3; i++)
         {
-            if (motors->is_motor_enabled(i))
+            if (motors->is_motor_enabled(motor_map[i]))
             {
-                motors->rc_write(i, motor_outputs[i]);
+                motors->rc_write(motor_map[i], motor_outputs[i]);
             }
         }
     }
