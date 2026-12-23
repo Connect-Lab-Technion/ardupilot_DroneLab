@@ -21,6 +21,10 @@ public:
     bool rc_calibration_checks(bool display_failure) override;
 
     bool disarm(AP_Arming::Method method, bool do_disarm_checks=true) override;
+
+    // mode 99 switches the motors on and off itself. It must report that here, or every normal
+    // disarm request (arm switch, ground station) is ignored as "already disarmed"
+    void set_armed_by_mode(bool is_armed) { armed = is_armed; }
     bool arm(AP_Arming::Method method, bool do_arming_checks=true) override;
 
 protected:

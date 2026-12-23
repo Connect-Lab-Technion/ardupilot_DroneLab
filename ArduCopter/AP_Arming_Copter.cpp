@@ -794,8 +794,21 @@ bool AP_Arming_Copter::disarm(const AP_Arming::Method method, bool do_disarm_che
         return true;
     }
 
+    // ArduPilot sees mode 99 as standing on the ground with the throttle down, also in flight. So only a person may
+    // disarm it. DISARM_DELAY, the battery failsafe and the like would drop it out of the air after some seconds.
+    // They had no effect in mode 99 before either; it has its own supervisor for faults
+    const bool mode99 = copter.flightmode->mode_number() == Mode::Number::SIMULINK;
+    if (mode99 && !AP_Arming::method_is_GCS(method) &&
+        method != AP_Arming::Method::AUXSWITCH &&
+        method != AP_Arming::Method::RUDDER &&
+        method != AP_Arming::Method::AFS &&
+        method != AP_Arming::Method::TERMINATION &&
+        method != AP_Arming::Method::FAILSAFE_ACTION_TERMINATE) {
+        return false;
+    }
+
     // do not allow disarm via mavlink if we think we are flying:
-    if (do_disarm_checks &&
+    if (do_disarm_checks && !mode99 &&
         AP_Arming::method_is_GCS(method) &&
         !copter.ap.land_complete) {
         return false;

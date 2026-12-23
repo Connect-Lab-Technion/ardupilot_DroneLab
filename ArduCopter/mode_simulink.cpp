@@ -114,6 +114,13 @@ const AP_Param::GroupInfo ModeSimulink::var_info[] = {
     // @User: Standard
     AP_GROUPINFO("_MOT_MAP", 12, ModeSimulink, sup_mot_map, 0),
 
+    // @Param: _POS
+    // @DisplayName: Mode-99 position hold
+    // @Description: Where the roll and pitch references come from. 0 uses the angles sent by the dashboard: nothing stops the drone from drifting. 1 uses the model's own position controller with its optical-flow estimate, and the dashboard's x and y: metres forward and right of the place, and in the heading, where mode 99 was entered. Needs a working optical flow sensor and a model generated with the 2026-12-23 flow values. Read when the mode is entered.
+    // @Values: 0:Dashboard angles,1:Position hold
+    // @User: Standard
+    AP_GROUPINFO("_POS", 13, ModeSimulink, pos_hold, 0),
+
     AP_GROUPEND
 };
 
@@ -143,7 +150,7 @@ static float sup_lean_deg(const AP_AHRS &a)
 void ModeSimulink::supervisor_reset()
 {
     sup_tilt_ms = sup_rate_ms = sup_motmax_ms = sup_motavg_ms = sup_acc_ms = 0;
-    sup_hgt_ms = sup_rnglost_ms = 0;
+    sup_hgt_ms = sup_rnglost_ms = sup_flowlost_ms = 0;
     sup_run_start_ms = 0;
     sup_log_ms = 0;
     sup_reported = 0;
@@ -292,12 +299,16 @@ bool ModeSimulink::supervisor_check(const float mot[4])
                 trig |= SUP_RNG_LOST;
             }
         }
+        // the model would go on with the last flow it saw, and drift away at that speed
+        if (pos_active && sup_held(!copter.optflow.healthy(), now, sup_flowlost_ms, 100)) {
+            trig |= SUP_FLOW_LOST;
+        }
         if (sup_tmax_s > 0 && (now - sup_run_start_ms) >= (uint32_t)sup_tmax_s * 1000U) {
             trig |= SUP_TIME;
         }
     } else {
         sup_tilt_ms = sup_rate_ms = sup_motmax_ms = sup_motavg_ms = sup_acc_ms = 0;
-        sup_hgt_ms = sup_rnglost_ms = 0;
+        sup_hgt_ms = sup_rnglost_ms = sup_flowlost_ms = 0;
         if (sup_running_prev) {
             // motors stopped by the dashboard: report this flight's peaks
             supervisor_report_peaks();
@@ -350,6 +361,8 @@ bool ModeSimulink::supervisor_trip(uint16_t trig, float tilt, float rate, float 
             gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: height %.0f cm", sup_name(), what, (double)rng);
         } else if (fresh & SUP_RNG_LOST) {
             gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: rangefinder lost", sup_name(), what);
+        } else if (fresh & SUP_FLOW_LOST) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: optical flow lost", sup_name(), what);
         } else if (fresh & SUP_TIME) {
             gcs().send_text(MAV_SEVERITY_CRITICAL, "%s SUP %s: time limit", sup_name(), what);
         }
@@ -400,8 +413,29 @@ bool ModeSimulink::init(bool ignore_checks)
         }
     }
 
-    // initialise the lab controller, with the reference filters as generated (mode 98 may have changed them)
-    ModeSimulinkRC::set_stick_filter(ModeSimulinkRC::MODEL_FILTER_W);
+    // where roll and pitch references come from, see M99_POS
+    pos_active = pos_hold > 0;
+    if (pos_active && !copter.optflow.healthy()) {
+        pos_active = false;
+        gcs().send_text(MAV_SEVERITY_CRITICAL, "M99: refused, no optical flow for M99_POS 1");
+        return false;
+    }
+    // The generated code is not in git, so check that it has the 2026-12-23 flow values. With the older ones
+    // (height plus 2, then divided by 100) the model sees almost no velocity, and holding the position is a fly-away
+    if (pos_active && !is_zero((float)FCS_model::FCS_model_P.Bias2_Bias)) {
+        pos_active = false;
+        gcs().send_text(MAV_SEVERITY_CRITICAL, "M99: refused, model has the old flow values");
+        return false;
+    }
+    FCS_model::FCS_model_P.Pos1Dashboard0_Value = pos_active ? 1.0 : 0.0;
+
+    // initialise the lab controller, with the reference filters as generated (mode 98 may have changed them). The
+    // position loop needs faster ones: with 3 rad/s its angle command arrives too late and the drone circles
+    if (!ModeSimulinkRC::set_stick_filter(pos_active ? POS_FILTER_W : ModeSimulinkRC::MODEL_FILTER_W) && pos_active) {
+        pos_active = false;
+        gcs().send_text(MAV_SEVERITY_CRITICAL, "M99: refused, reference filter unknown for M99_POS 1");
+        return false;
+    }
     labController.initialize();
 
     // arm motors
@@ -439,6 +473,9 @@ bool ModeSimulink::init(bool ignore_checks)
     memset(&mavlink_data, 0, sizeof(mavlink_data));
 
     gcs().send_text(MAV_SEVERITY_INFO, "SIMULINK: intitialised");
+    // which generated gains are in this build: the firmware version alone does not tell (1000 x kp of roll and pitch; board no. 1: 0.75 1.00)
+    gcs().send_text(MAV_SEVERITY_INFO, "M99: %s, 1000 kp %.2f %.2f", pos_active ? "position hold" : "dashboard angles",
+                    (double)(FCS_model::FCS_model_P.kp_rol * 1000.0), (double)(FCS_model::FCS_model_P.kp_pit * 1000.0));
     return true;
 }
 
@@ -633,6 +670,15 @@ void ModeSimulink::store_telemetry(const in_dashboard &dashboard_data, const in_
 // is called at 400Hz for most flight controllers. Always greater than 100Hz
 void ModeSimulink::run()
 {
+    // disarmed by the arm switch, a ground station or a failsafe: leave the mode, so that arming
+    // again cannot restart the model. Mode 99 has to be selected again
+    if (!motors->armed()) {
+        gcs().send_text(MAV_SEVERITY_CRITICAL, "M99: disarmed, leaving mode 99");
+        exit();
+        set_mode(Mode::Number::STABILIZE, ModeReason::UNKNOWN);
+        return;
+    }
+
     // check if we have received a message from the dashboard within a given time, otherwise exit
     // dashboard watchdog, M99_WD_MS (was a fixed 2000 ms)
     if (check_if_received_message_from_dashboard((uint32_t)constrain_int16(sup_wd_ms, 100, 2000))) {
@@ -712,6 +758,13 @@ void ModeSimulink::exit()
 
 void ModeSimulink::disarm_motors()
 {
+    // re-enable failsafes, also when something else has disarmed already
+    g.failsafe_throttle.load();
+    g.failsafe_gcs.load();
+    g.fs_ekf_action.load();
+    hal.rcout->enable_channel_mask_updates();
+    copter.arming.set_armed_by_mode(false);
+
     if (!hal.util->get_soft_armed())
     {
         return;
@@ -723,12 +776,6 @@ void ModeSimulink::disarm_motors()
 
     // un-reverse the motors
     change_motor_direction(false);
-    hal.rcout->enable_channel_mask_updates();
-
-    // re-enable failsafes
-    g.failsafe_throttle.load();
-    g.failsafe_gcs.load();
-    g.fs_ekf_action.load();
 }
 
 void ModeSimulink::change_motor_direction(bool reverse)
@@ -783,6 +830,7 @@ void ModeSimulink::arm_motors() // TODO: add failsafes
     // arm
     motors->armed(true);
     hal.util->set_soft_armed(true);
+    copter.arming.set_armed_by_mode(true);
 }
 
 // actually write values to the motors
@@ -803,6 +851,13 @@ void ModeSimulink::output_to_motors()
             if (motors->is_motor_enabled(motor_map[i]))
             {
                 motors->rc_write(motor_map[i], motor_outputs[i]);
+            }
+        }
+    } else {
+        // never leave the last command standing
+        for (uint8_t i = 0; i < 4; i++) {
+            if (motors->is_motor_enabled(motor_map[i])) {
+                motors->rc_write(motor_map[i], motors->get_pwm_output_min());
             }
         }
     }

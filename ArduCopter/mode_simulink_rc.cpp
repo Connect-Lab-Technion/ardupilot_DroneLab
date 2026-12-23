@@ -224,6 +224,7 @@ void ModeSimulinkRC::start_model()
     if (!set_stick_filter(constrain_float(rc_stick_w, MODEL_FILTER_W, 30.0f))) {
         gcs().send_text(MAV_SEVERITY_WARNING, "M98: stick filter unknown, slow sticks");
     }
+    FCS_model::FCS_model_P.Pos1Dashboard0_Value = 0.0;      // mode 99 may have switched its position controller on
     labController.initialize();
     est_roll = est_pitch = est_yaw = 0.0f;
     yaw_ref = 0.0f;

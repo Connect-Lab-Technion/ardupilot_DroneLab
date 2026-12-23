@@ -489,6 +489,7 @@ protected:
         SUP_RNG_LOST = 1U << 6,
         SUP_TIME     = 1U << 7,
         SUP_NAN      = 1U << 8,            // model output not finite (mode 98)
+        SUP_FLOW_LOST = 1U << 9,           // no optical flow while mode 99 holds the position with it
     };
 
     // ---- mode-99 safety supervisor (see mode_simulink.cpp) ----
@@ -510,8 +511,12 @@ protected:
     AP_Int16 sup_tmax_s;          // M99_TMAX
     AP_Float sup_start_tilt_deg;  // M99_START_TILT
     AP_Int8  sup_mot_map;         // M99_MOT_MAP: 0 not chosen, 1 by place on the frame, 2 straight
+    AP_Int8  pos_hold;            // M99_POS: 0 dashboard angles, 1 the model's position controller
+    bool     pos_active;          // M99_POS as read when the mode was entered
+    static constexpr float POS_FILTER_W = 10.0f;    // reference filter speed with M99_POS 1, rad/s
 
     uint32_t sup_tilt_ms, sup_rate_ms, sup_motmax_ms, sup_motavg_ms, sup_acc_ms;
+    uint32_t sup_flowlost_ms;
     uint32_t sup_hgt_ms, sup_rnglost_ms;   // start of the current exceedance, 0 = none
     uint32_t sup_run_start_ms;             // first time the motors ran since entering the mode
     uint32_t sup_log_ms;
